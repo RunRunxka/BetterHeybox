@@ -84,7 +84,9 @@ object LiquidGlassInstaller {
             if (!isGlassEnabled(main) || prefersExternalLiquidGlass(main)) {
                 return
             }
-            uninstallGlass(main)
+            if (!uninstallGlass(main)) {
+                return
+            }
             scheduleInstall(main)
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("apply glass style failed", t)
@@ -139,10 +141,20 @@ object LiquidGlassInstaller {
             if (main == null) {
                 return
             }
+            val root = findViewByName<ViewGroup>(main, ID_ROOT)
+            if (root != null && !prepareGlassRoot(root)) {
+                LiquidGlassLog.log(Log.WARN,
+                    "pending glass restore failed, skip mode switch")
+                return
+            }
             if (isGlassEnabled(activity)) {
                 scheduleInstall(main)
             } else {
-                uninstallGlass(main)
+                if (!uninstallGlass(main)) {
+                    LiquidGlassLog.log(Log.WARN,
+                        "uninstall glass failed, skip classic immersive")
+                    return
+                }
                 applyImmersive(main)
                 applyClassicImmersive(main)
             }
@@ -154,6 +166,7 @@ object LiquidGlassInstaller {
     @JvmStatic
     fun scheduleInstall(activity: Activity) {
         sMainRef = WeakReference(activity)
+        discardDestroyedSnapshot()
         if (prefersExternalLiquidGlass(activity)) {
             return
         }
@@ -164,11 +177,16 @@ object LiquidGlassInstaller {
                     return@post
                 }
                 applyImmersive(activity)
+                val root = findViewByName<ViewGroup>(activity, ID_ROOT)
                 if (!isGlassEnabled(activity)) {
+                    if (root != null && !prepareGlassRoot(root)) {
+                        LiquidGlassLog.log(Log.WARN,
+                            "pending glass restore failed, skip classic immersive")
+                        return@post
+                    }
                     applyClassicImmersive(activity)
                     return@post
                 }
-                val root = findViewByName<ViewGroup>(activity, ID_ROOT)
                 if (root == null) {
                     LiquidGlassLog.log(Log.WARN,
                         "root view " + ID_ROOT + " not found, retry in 200ms")
@@ -185,9 +203,6 @@ object LiquidGlassInstaller {
                     }, 200L)
                     return@post
                 }
-                if (root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) != null) {
-                    return@post
-                }
                 install(activity, root)
             } catch (t: Throwable) {
                 LiquidGlassLog.logErr("scheduleInstall failed", t)
@@ -195,27 +210,68 @@ object LiquidGlassInstaller {
         }
     }
 
-    private class BarSnapshot {
-        var barIndex = -1
-        var tipsIndex = -1
-        var midIndex = -1
-        var barLp: ViewGroup.LayoutParams? = null
-        var tipsLp: ViewGroup.LayoutParams? = null
-        var midLp: ViewGroup.LayoutParams? = null
+    private class ControlSnapshot(
+        val view: View,
+        val parent: ViewGroup,
+        val index: Int,
+        val lp: ViewGroup.LayoutParams?
+    ) {
+        val visibility = view.getVisibility()
+        val translationX = view.getTranslationX()
+        val translationY = view.getTranslationY()
+        var modified = false
+
+        fun restoreViewState() {
+            view.setVisibility(visibility)
+            view.setTranslationX(translationX)
+            view.setTranslationY(translationY)
+        }
+
+        fun detachFrom(root: ViewGroup) {
+            try {
+                root.removeView(view)
+            } finally {
+                if (view.getParent() !== root) {
+                    modified = true
+                }
+            }
+        }
+    }
+
+    private class ContentSnapshot(
+        val view: View,
+        val aboveRule: Int
+    ) {
+        var ruleModified = false
+    }
+
+    private class BarSnapshot(
+        val root: ViewGroup,
+        val activity: Activity,
+        val bar: ControlSnapshot,
+        val tips: ControlSnapshot?,
+        val midTab: ControlSnapshot?,
+        val midChildVisibility: IntArray?
+    ) {
         var barBackground: Drawable? = null
         var barPadLeft = 0
         var barPadTop = 0
         var barPadRight = 0
         var barPadBottom = 0
-        var contentAboveRule = 0
+
+        var content: ContentSnapshot? = null
+
         var legacyShadow: View? = null
-        // 直接持有视图引用：安装中途抛异常时视图可能已从根布局摘除，
-        // 无法再通过 findViewById 找回，回滚时用作兜底。
-        var barRef: ViewGroup? = null
-        var tipsRef: ViewGroup? = null
-        var midTabRef: View? = null
-        var hostRef: ViewGroup? = null
+        var legacyShadowVisibility = View.VISIBLE
+
+        var host: ViewGroup? = null
+        var restoreFailed = false
     }
+
+    private class RestoreTarget(
+        val state: ControlSnapshot,
+        val applyState: () -> Unit
+    )
 
     @Volatile
     private var sSnapshot: BarSnapshot? = null
@@ -223,120 +279,217 @@ object LiquidGlassInstaller {
     @Volatile
     private var sSyncGen = 0
 
-    private fun uninstallGlass(activity: Activity) {
+    private fun uninstallGlass(activity: Activity): Boolean {
         try {
-            val root = findViewByName<ViewGroup>(activity, ID_ROOT)
-            if (root == null
-                || root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) == null
-            ) {
-                return
+            discardDestroyedSnapshot()
+            val root = findViewByName<ViewGroup>(activity, ID_ROOT) ?: return true
+            val snap = sSnapshot
+            if (snap != null && snap.root === root) {
+                val pending = snap.restoreFailed
+                if (!restoreOriginalLayout(snap)) {
+                    LiquidGlassLog.log(Log.WARN,
+                        "uninstall glass incomplete, restore snapshot retained")
+                    return false
+                }
+                root.requestLayout()
+                LiquidGlassLog.log(Log.INFO,
+                    if (pending) "pending glass restore completed"
+                    else "liquid glass uninstalled")
+                return true
             }
-            restoreOriginalLayout(activity, root, sSnapshot)
-            root.requestLayout()
-            LiquidGlassLog.log(Log.INFO, "liquid glass uninstalled")
+            if (root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) != null) {
+                LiquidGlassLog.log(Log.WARN,
+                    "uninstall glass skipped: snapshot root mismatch")
+                return false
+            }
+            return true
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("uninstall glass failed", t)
+            return false
         }
     }
 
     /**
-     * 把底栏、提示条与中间按钮还原回根布局，并解除安装期间注册的监听。
-     * 正常卸载与安装失败回滚共用，保证异常时不会残留隐藏状态或重复监听。
+     * 进入某个根布局前统一处理已有快照：同根未完成恢复先补齐，
+     * 切换根布局时先恢复旧根并作废旧监听/回调代次，失败则保留记录禁止覆盖。
      */
-    private fun restoreOriginalLayout(activity: Activity, root: ViewGroup?, snap: BarSnapshot?) {
+    private fun prepareGlassRoot(root: ViewGroup): Boolean {
+        val snap = sSnapshot ?: return true
+        if (snap.activity.isDestroyed) {
+            discardDestroyedSnapshot()
+            return true
+        }
+        if (snap.root === root && !snap.restoreFailed
+            && snap.host?.getParent() === root
+        ) {
+            return true
+        }
+        return restoreOriginalLayout(snap)
+    }
+
+    /**
+     * 旧 Activity 销毁后不再恢复其布局，只释放其监听与全局快照引用。
+     * 在现有生命周期入口（onCreate/onResume/卸载）进入时确认并清理。
+     */
+    private fun discardDestroyedSnapshot() {
+        val snap = sSnapshot ?: return
+        if (!snap.activity.isDestroyed) {
+            return
+        }
         sSyncGen++
         cancelGlassAnimators()
-        val bar = findViewByName<ViewGroup>(activity, ID_BAR) ?: snap?.barRef
-        val tips = findViewByName<ViewGroup>(activity, ID_TIPS) ?: snap?.tipsRef
-        val midTab = findViewByName<View>(activity, ID_MID_TAB) ?: snap?.midTabRef
-        val content = findViewByName<View>(activity, ID_CONTENT)
+        releaseGlassListeners(snap)
+        InWindowTipWatcher.stop()
+        resetGlassState()
+        sSnapshot = null
+        LiquidGlassLog.log(Log.INFO, "discarded glass snapshot of destroyed activity")
+    }
+
+    private fun releaseGlassListeners(snap: BarSnapshot) {
         try {
-            unwrapCheckedListener(bar)
+            unwrapCheckedListener(snap.bar.view as ViewGroup)
         } catch (t: Throwable) {
-            LiquidGlassLog.logErr("restore checked listener failed", t)
+            LiquidGlassLog.logErr("release checked listener failed", t)
         }
         try {
-            removeMidPreDraw(midTab)
+            removeMidPreDraw(snap.midTab?.view)
         } catch (t: Throwable) {
-            LiquidGlassLog.logErr("restore mid tab listener failed", t)
+            LiquidGlassLog.logErr("release mid tab listener failed", t)
         }
         try {
             removeSearchVisibilityListener()
         } catch (t: Throwable) {
-            LiquidGlassLog.logErr("restore search listener failed", t)
+            LiquidGlassLog.logErr("release search listener failed", t)
         }
-        if (content != null && snap != null) {
+    }
+
+    /**
+     * 仅还原本次安装确实改动过的控件：按原父容器与原索引重新挂载，并恢复原始
+     * 可见性与位移。全部成功后清理快照；任一挂载/还原失败则保留快照并返回 false。
+     */
+    private fun restoreOriginalLayout(snap: BarSnapshot): Boolean {
+        sSyncGen++
+        cancelGlassAnimators()
+        val barSnap = snap.bar
+        val tipsSnap = snap.tips
+        val midSnap = snap.midTab
+        releaseGlassListeners(snap)
+        var ok = true
+        val contentSnap = snap.content
+        if (contentSnap != null && contentSnap.ruleModified) {
             try {
-                val clp = content.getLayoutParams()
-                if (clp is RelativeLayout.LayoutParams) {
-                    clp.getRules()[RelativeLayout.ABOVE] = snap.contentAboveRule
-                    content.setLayoutParams(clp)
-                }
+                val clp = contentSnap.view.getLayoutParams() as RelativeLayout.LayoutParams
+                clp.getRules()[RelativeLayout.ABOVE] = contentSnap.aboveRule
+                contentSnap.view.setLayoutParams(clp)
+                contentSnap.ruleModified = false
             } catch (t: Throwable) {
                 LiquidGlassLog.logErr("restore content rule failed", t)
+                ok = false
             }
         }
-        val legacyShadow = snap?.legacyShadow
+        val legacyShadow = snap.legacyShadow
         if (legacyShadow != null) {
             try {
-                legacyShadow.setVisibility(View.VISIBLE)
+                legacyShadow.setVisibility(snap.legacyShadowVisibility)
+                snap.legacyShadow = null
             } catch (t: Throwable) {
                 LiquidGlassLog.logErr("restore legacy shadow failed", t)
+                ok = false
             }
         }
-        val host = (root?.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG)
-            ?: snap?.hostRef)
-        removeFromParent(bar)
-        removeFromParent(tips)
-        removeFromParent(midTab)
-        if (host != null) {
-            removeFromParent(host)
+        if (!removeFromParent(snap.host)) {
+            ok = false
+        } else {
+            snap.host = null
         }
-        if (root != null && bar != null && snap != null) {
-            try {
+        val targets = ArrayList<RestoreTarget>(3)
+        if (barSnap.modified) {
+            targets.add(RestoreTarget(barSnap) {
+                val bar = barSnap.view as ViewGroup
                 bar.setBackground(snap.barBackground)
                 bar.setPadding(snap.barPadLeft, snap.barPadTop,
                     snap.barPadRight, snap.barPadBottom)
-                bar.setVisibility(View.VISIBLE)
-                root.addView(bar, readdIndex(snap.barIndex, root), snap.barLp)
-            } catch (t: Throwable) {
-                LiquidGlassLog.logErr("restore bar failed", t)
-            }
+                barSnap.restoreViewState()
+            })
         }
-        if (root != null && tips != null && snap != null && snap.tipsLp != null) {
-            try {
-                root.addView(tips, readdIndex(snap.tipsIndex, root), snap.tipsLp)
-            } catch (t: Throwable) {
-                LiquidGlassLog.logErr("restore tips failed", t)
-            }
+        if (tipsSnap != null && tipsSnap.modified) {
+            val state = tipsSnap
+            targets.add(RestoreTarget(state) {
+                state.restoreViewState()
+            })
         }
-        if (root != null && midTab != null && snap != null && snap.midLp != null) {
-            try {
-                midTab.setTranslationX(0f)
-                midTab.setVisibility(View.VISIBLE)
-                restoreChildren(midTab)
-                root.addView(midTab, readdIndex(snap.midIndex, root), snap.midLp)
-            } catch (t: Throwable) {
-                LiquidGlassLog.logErr("restore mid tab failed", t)
+        if (midSnap != null && midSnap.modified) {
+            val state = midSnap
+            targets.add(RestoreTarget(state) {
+                val mid = state.view
+                state.restoreViewState()
+                val childVis = snap.midChildVisibility
+                if (mid is ViewGroup && childVis != null) {
+                    val count = Math.min(mid.getChildCount(), childVis.size)
+                    for (i in 0 until count) {
+                        mid.getChildAt(i).setVisibility(childVis[i])
+                    }
+                }
+            })
+        }
+        targets.sortBy { it.state.index }
+        var missingBefore = 0
+        for (target in targets) {
+            val state = target.state
+            val index = state.index - missingBefore
+            if (!restoreTarget(target, index)) {
+                ok = false
+                if (state.modified) {
+                    missingBefore++
+                }
             }
         }
         resetGlassState()
+        if (!ok) {
+            snap.restoreFailed = true
+            return false
+        }
+        sSnapshot = null
+        return true
+    }
+
+    private fun restoreTarget(target: RestoreTarget, index: Int): Boolean {
+        val state = target.state
+        if (!removeFromParent(state.view)) {
+            return false
+        }
+        return try {
+            target.applyState()
+            state.parent.addView(
+                state.view, readdIndex(index, state.parent), state.lp)
+            true
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("restore glass view failed", t)
+            false
+        } finally {
+            if (state.view.getParent() === state.parent) {
+                state.modified = false
+            }
+        }
     }
 
     private fun readdIndex(originalIndex: Int, root: ViewGroup): Int {
         return Math.max(0, Math.min(originalIndex, root.getChildCount()))
     }
 
-    private fun removeFromParent(v: View?) {
-        if (v != null) {
-            try {
-                val parent = v.getParent()
-                if (parent is ViewGroup) {
-                    parent.removeView(v)
-                }
-            } catch (t: Throwable) {
-                LiquidGlassLog.logErr("removeFromParent failed", t)
+    private fun removeFromParent(v: View?): Boolean {
+        if (v == null) {
+            return true
+        }
+        return try {
+            val parent = v.getParent()
+            if (parent is ViewGroup) {
+                parent.removeView(v)
             }
+            true
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("removeFromParent failed", t)
+            false
         }
     }
 
@@ -370,7 +523,6 @@ object LiquidGlassInstaller {
         sBasePadBottom = 0
         sInstallPadBottom = 0
         sNavPad = 0
-        sSnapshot = null
         resetWidthAnimState()
     }
 
@@ -484,6 +636,11 @@ object LiquidGlassInstaller {
     }
 
     private fun install(activity: Activity, root: ViewGroup) {
+        if (!prepareGlassRoot(root)) {
+            LiquidGlassLog.log(Log.WARN,
+                "pending glass restore failed, skip install")
+            return
+        }
         if (root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) != null) {
             return
         }
@@ -496,36 +653,56 @@ object LiquidGlassInstaller {
                         (bar != null && bar.getParent() === root) + ")")
             return
         }
-        val tips = findViewByName<ViewGroup>(activity, ID_TIPS)
-        val midTab = findViewByName<View>(activity, ID_MID_TAB)
+        val rawTips = findViewByName<ViewGroup>(activity, ID_TIPS)
+        val rawMidTab = findViewByName<View>(activity, ID_MID_TAB)
         val content = findViewByName<ViewGroup>(activity, ID_CONTENT)
         val videoFull = findViewByName<View>(activity, ID_VIDEO_FULL)
 
-        restoreClassicImmersive(bar, midTab)
+        restoreClassicImmersive(bar, rawMidTab)
 
-        val snap = BarSnapshot()
-        snap.barIndex = root.indexOfChild(bar)
-        snap.tipsIndex = if (tips != null) root.indexOfChild(tips) else -1
-        snap.midIndex = if (midTab != null) root.indexOfChild(midTab) else -1
-        snap.barLp = bar.getLayoutParams()
-        snap.tipsLp = if (tips != null) tips.getLayoutParams() else null
-        snap.midLp = if (midTab != null) midTab.getLayoutParams() else null
+        // 只接管直接位于根布局下的控件；嵌套在其它容器中的控件保持原位不动。
+        val tips = if (rawTips != null && rawTips.getParent() === root) rawTips else null
+        val midTab = if (rawMidTab != null && rawMidTab.getParent() === root) rawMidTab else null
+
+        val tipsSnap = tips?.let {
+            ControlSnapshot(it, root, root.indexOfChild(it), it.getLayoutParams())
+        }
+        val midSnap = midTab?.let {
+            ControlSnapshot(it, root, root.indexOfChild(it), it.getLayoutParams())
+        }
+        var midChildVisibility: IntArray? = null
+        if (midTab is ViewGroup) {
+            val count = midTab.getChildCount()
+            val vis = IntArray(count)
+            for (i in 0 until count) {
+                vis[i] = midTab.getChildAt(i).getVisibility()
+            }
+            midChildVisibility = vis
+        }
+        val snap = BarSnapshot(
+            root,
+            activity,
+            ControlSnapshot(bar, root, root.indexOfChild(bar), bar.getLayoutParams()),
+            tipsSnap,
+            midSnap,
+            midChildVisibility
+        )
         snap.barBackground = bar.getBackground()
         snap.barPadLeft = bar.getPaddingLeft()
         snap.barPadTop = bar.getPaddingTop()
         snap.barPadRight = bar.getPaddingRight()
         snap.barPadBottom = bar.getPaddingBottom()
-        snap.contentAboveRule = if (content != null
-            && content.getLayoutParams() is RelativeLayout.LayoutParams
-        ) {
-            (content.getLayoutParams() as RelativeLayout.LayoutParams)
-                .getRules()[RelativeLayout.ABOVE]
+        val contentSnap = if (content != null && content.getParent() === root) {
+            val clp = content.getLayoutParams()
+            if (clp is RelativeLayout.LayoutParams) {
+                ContentSnapshot(content, clp.getRules()[RelativeLayout.ABOVE])
+            } else {
+                null
+            }
         } else {
-            0
+            null
         }
-        snap.barRef = bar
-        snap.tipsRef = tips
-        snap.midTabRef = midTab
+        snap.content = contentSnap
         sSnapshot = snap
 
         try {
@@ -547,7 +724,7 @@ object LiquidGlassInstaller {
                 }
             }
 
-            snap.legacyShadow = hideLegacyShadow(root, bar.getId())
+            hideLegacyShadow(root, bar.getId(), snap)
 
             val barHeightSpec = bar.getLayoutParams().height
             val navPad = computeNavInsetPadding(activity, root, bar)
@@ -556,17 +733,16 @@ object LiquidGlassInstaller {
             sInstallPadBottom = origBarPadBottom + navPad
             val miuixDocked = isMiuixEnabled(activity)
             val host = LiquidGlassHostLayout(ctx, root, bar)
-            snap.hostRef = host
             if (miuixDocked) {
                 host.setId(View.generateViewId())
             }
 
-            root.removeView(bar)
-            if (tips != null && tips.getParent() === root) {
-                root.removeView(tips)
+            snap.bar.detachFrom(root)
+            if (tipsSnap != null) {
+                tipsSnap.detachFrom(root)
             }
-            if (midTab != null && midTab.getParent() === root) {
-                root.removeView(midTab)
+            if (midSnap != null) {
+                midSnap.detachFrom(root)
             }
 
             val insertAt = if (videoFull != null && videoFull.getParent() === root) {
@@ -574,6 +750,7 @@ object LiquidGlassInstaller {
             } else {
                 root.getChildCount()
             }
+            snap.host = host
             root.addView(host, insertAt, hostLp)
             sHostRef = host
             applyBarSideMargins(host)
@@ -615,15 +792,18 @@ object LiquidGlassInstaller {
             if (!rendererOk) {
                 LiquidGlassLog.log(Log.WARN,
                     "glass renderer failed, restoring original bar layout")
-                restoreOriginalLayout(activity, root, snap)
+                restoreOriginalLayout(snap)
                 return
             }
 
-            if (content != null && content.getParent() === root) {
-                val clp = content.getLayoutParams() as RelativeLayout.LayoutParams
-                clp.getRules()[RelativeLayout.ABOVE] =
-                    if (miuixDocked) host.getId() else 0
-                content.setLayoutParams(clp)
+            if (contentSnap != null && contentSnap.view.getParent() === root) {
+                val clp = contentSnap.view.getLayoutParams()
+                if (clp is RelativeLayout.LayoutParams) {
+                    contentSnap.ruleModified = true
+                    clp.getRules()[RelativeLayout.ABOVE] =
+                        if (miuixDocked) host.getId() else 0
+                    contentSnap.view.setLayoutParams(clp)
+                }
             }
 
             root.requestLayout()
@@ -659,7 +839,10 @@ object LiquidGlassInstaller {
                 })
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("install glass failed, restoring original bar layout", t)
-            restoreOriginalLayout(activity, root, snap)
+            if (!restoreOriginalLayout(snap)) {
+                LiquidGlassLog.log(Log.WARN,
+                    "install rollback incomplete, restore snapshot retained")
+            }
         }
     }
 
@@ -855,7 +1038,10 @@ object LiquidGlassInstaller {
             applyTabBarOverLight(tabBar, darkSeed)
 
             mountCenterButton(activity, host, midTab, tips)
-            rebuildTabBar(tabBar)
+            if (!rebuildTabBar(tabBar)) {
+                LiquidGlassLog.log(Log.WARN, "tabbar: initial build failed")
+                return false
+            }
 
             placeCenterNow(host, tabBar, sCenterRefStatic, 0)
             applyBarGeometry()
@@ -977,12 +1163,12 @@ object LiquidGlassInstaller {
         }
     }
 
-    private fun rebuildTabBar(tabBar: LiquidGlassTabBar) {
+    private fun rebuildTabBar(tabBar: LiquidGlassTabBar): Boolean {
         try {
             val bar = sRadioBarRef.get()
             val host = sHostRef
             if (bar == null || host == null) {
-                return
+                return false
             }
             val context = tabBar.getContext()
             GlassConfig.load(context)
@@ -991,7 +1177,7 @@ object LiquidGlassInstaller {
             val hostOrder = collectVisibleButtons(bar)
             if (hostOrder.isEmpty()) {
                 LiquidGlassLog.log(Log.WARN, "tabbar: no radio buttons found")
-                return
+                return false
             }
             val searchInBar = isSearchInBar(context)
             val searchDrawable = if (searchInBar) moduleSearchDrawable(context) else null
@@ -1003,7 +1189,7 @@ object LiquidGlassInstaller {
 
             val tokens = applyOrderTokens(hostOrder, GlassConfig.tabOrder, searchUsable)
             if (tokens.isEmpty()) {
-                return
+                return false
             }
 
             val sig = StringBuilder()
@@ -1042,14 +1228,13 @@ object LiquidGlassInstaller {
                                 + ", expected=" + expectedSearchIndex + ")")
                     sBuildSig = ""
                     restoreHiddenSearchIcons()
-                    return
+                    return false
                 }
                 val searchApplied = sSearchTabIndex >= 0
                         && findTabsRow(tabBar, appliedCount) != null
                 syncTopSearchIconVisibility(context, searchApplied)
-                return
+                return true
             }
-            sBuildSig = nextSig
 
             val items: MutableList<LiquidGlassTabBar.TabItem> =
                 ArrayList(tokens.size)
@@ -1077,7 +1262,7 @@ object LiquidGlassInstaller {
             }
             if (items.isEmpty()) {
                 LiquidGlassLog.log(Log.WARN, "tabbar: no items built, skip")
-                return
+                return false
             }
             if (nextSearchIndex >= 0) {
                 LiquidGlassLog.log(Log.INFO,
@@ -1085,14 +1270,14 @@ object LiquidGlassInstaller {
                             + " (token order=" + tokens + ")")
             }
 
-            sVisibleButtons.clear()
-            sVisibleButtons.addAll(buttons)
-
-            sAppliedOrder.clear()
-            sAppliedOrder.addAll(tokens)
+            sBuildSig = ""
             sSyncing = true
             try {
                 tabBar.setTabs(items)
+                sVisibleButtons.clear()
+                sVisibleButtons.addAll(buttons)
+                sAppliedOrder.clear()
+                sAppliedOrder.addAll(tokens)
                 sSearchTabIndex = nextSearchIndex
                 applyBarMode(bar, tabBar)
                 val checked = bar.getCheckedRadioButtonId()
@@ -1122,6 +1307,7 @@ object LiquidGlassInstaller {
             } finally {
                 sSyncing = false
             }
+            sBuildSig = nextSig
             val h2 = host
             val t2 = tabBar
             host.post { placeCenterNow(h2, t2, sCenterRefStatic, 0) }
@@ -1130,8 +1316,10 @@ object LiquidGlassInstaller {
                         + " order=" + sAppliedOrder
                         + " publishHidden=" + publishHidden
                         + " searchInBar=" + (sSearchTabIndex >= 0))
+            return true
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("glass tab bar rebuild failed", t)
+            return false
         }
     }
 
@@ -3536,7 +3724,7 @@ object LiquidGlassInstaller {
         }
     }
 
-    private fun hideLegacyShadow(root: ViewGroup, barId: Int): View? {
+    private fun hideLegacyShadow(root: ViewGroup, barId: Int, snap: BarSnapshot) {
         for (i in 0 until root.getChildCount()) {
             val child = root.getChildAt(i)
             if (child.javaClass == View::class.java && child.getBackground() != null) {
@@ -3545,13 +3733,16 @@ object LiquidGlassInstaller {
                     if (lp
                             .getRules()[RelativeLayout.ABOVE] == barId
                     ) {
-                        child.setVisibility(View.GONE)
-                        return child
+                        if (child.getVisibility() != View.GONE) {
+                            snap.legacyShadow = child
+                            snap.legacyShadowVisibility = child.getVisibility()
+                            child.setVisibility(View.GONE)
+                        }
+                        return
                     }
                 }
             }
         }
-        return null
     }
 
     private fun copyMargins(src: RelativeLayout.LayoutParams,
