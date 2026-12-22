@@ -1362,7 +1362,11 @@ class SettingsEntryHook(private val module: MainModule) {
                     ) {
                         MessageRedDotHook.refresh()
                     }
-                    if (App.KEY_LIQUID_GLASS == def.key ||
+                    if (App.KEY_GLASS_OS3_FLOATING_BAR == def.key) {
+                        if (GlassConfig.isOs3FloatingAvailable()) {
+                            LiquidGlassInstaller.applyGlassStyle(activity)
+                        }
+                    } else if (App.KEY_LIQUID_GLASS == def.key ||
                         App.KEY_MIUIX_BOTTOM_BAR == def.key
                     ) {
                         if (isChecked) {

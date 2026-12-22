@@ -70,15 +70,10 @@ internal object GlassConfig {
 
     @JvmField @Volatile var tabOrder = ""
 
-    /**
-     * PR 1 尚未实现 OS3 悬浮视图渲染（计划在 PR 2 落地），
-     * 此处固定返回 false，使已打开的 OS3 偏好安全降级到经典 MIUIX 底栏。
-     */
-    private const val OS3_FLOATING_RENDERER_READY = false
-
+    /** OS3 悬浮底栏首版仅面向 Android 13（API 33）及以上，低版本回落经典 MIUIX。 */
     @JvmStatic
     fun isOs3FloatingAvailable(): Boolean =
-        OS3_FLOATING_RENDERER_READY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
     @JvmStatic
     fun isOs3FloatingPrefEnabled(ctx: Context?): Boolean =

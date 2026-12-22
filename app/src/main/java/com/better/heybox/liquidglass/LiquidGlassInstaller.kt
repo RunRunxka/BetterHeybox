@@ -9,6 +9,13 @@ import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.util.DisplayMetrics
@@ -39,6 +46,8 @@ import com.better.heybox.GlassProvider
 import com.better.heybox.HeyboxPrefs
 import com.better.heybox.ThemeUtils
 import com.better.heybox.hooks.BottomTabHook
+import com.better.heybox.liquidglass.os3.Os3FloatingBar
+import com.better.heybox.liquidglass.os3.Os3FloatingMetrics
 import com.example.liquidglass.GlassMaterial
 import com.example.liquidglass.LiquidGlassTabBar
 import com.example.liquidglass.LiquidGlassView
@@ -534,6 +543,7 @@ object LiquidGlassInstaller {
     }
 
     private fun resetGlassState() {
+        removeOs3InsetsSync()
         sTabBarActive = false
         sTabBarRef = EMPTY_BAR_REF
         sRadioBarRef = EMPTY_RADIO_REF
@@ -912,7 +922,14 @@ object LiquidGlassInstaller {
     private var sNavPad = 0
 
     private fun applyNavPadState(host: ViewGroup?) {
-        if (host == null || sInstallPadBottom <= 0) {
+        if (host == null) {
+            return
+        }
+        if (currentBottomBarMode(host.getContext()) == BottomBarMode.MIUIX_OS3) {
+            applyOs3HostPadding(host)
+            return
+        }
+        if (sInstallPadBottom <= 0) {
             return
         }
         val target = if (GlassConfig.immersiveGestureNavigation) {
@@ -962,7 +979,10 @@ object LiquidGlassInstaller {
             applyNavPadState(sHostRef)
             applyBarGeometry()
             val bar = sTabBarRef.get()
-            if (bar is ViewGroup) {
+            if (bar is Os3FloatingBar) {
+                bar.refreshTheme()
+                bar.invalidate()
+            } else if (bar is ViewGroup) {
                 bar.invalidate()
                 val droplet = findDroplet(bar)
                 if (droplet != null) {
@@ -1009,9 +1029,12 @@ object LiquidGlassInstaller {
             sRadioBarRef = WeakReference(bar)
             sContentViewRef = WeakReference(content)
             sCenterRefStatic = null
-            val tabBar: LiquidGlassTabBar =
-                if (isMiuixEnabled(activity)) MiuixGlassTabBar(activity)
-                else ThemeAwareGlassTabBar(activity)
+            val isOs3 = currentBottomBarMode(activity) == BottomBarMode.MIUIX_OS3
+            val tabBar: View = when {
+                isOs3 -> Os3FloatingBar(activity)
+                isMiuixEnabled(activity) -> MiuixGlassTabBar(activity)
+                else -> ThemeAwareGlassTabBar(activity)
+            }
             sTabBarRef = WeakReference(tabBar)
             resetWidthAnimState()
             sBuildSig = ""
@@ -1037,47 +1060,61 @@ object LiquidGlassInstaller {
             if (tabBar is MiuixGlassTabBar) {
                 tabBar.setPadding(tabBar.getPaddingLeft(), tabBar.getPaddingTop(),
                     tabBar.getPaddingRight(), Math.max(0, navPad))
-            } else {
+            } else if (tabBar is LiquidGlassTabBar) {
                 applyQwea0Params(tabBar, content, density, false)
-            }
-            installTintOverride()
-
-            host.addView(tabBar, host.getChildCount(), FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.FILL_HORIZONTAL))
-
-            tabBar.onTabSelected = handler@{ index ->
-                try {
-                    if (sSearchTabIndex >= 0 && index == sSearchTabIndex) {
-                        restoreTabSelection(tabBar)
-                        if (!openSearchPage(tabBar.context)) {
-                            LiquidGlassLog.log(Log.WARN,
-                                "search-tab: openSearchPage failed, stay on current tab")
-                        }
-                        return@handler
-                    }
-                    if (sSyncing || index < 0
-                        || index >= sVisibleButtons.size
-                    ) {
-                        return@handler
-                    }
-                    if (applyTabWidths(tabBar.selectedIndex)) {
-                        reanimateDroplet(tabBar)
-                    }
-                    val rb = sVisibleButtons[index]
-                    if (rb != null && !rb.isChecked()) {
-                        rb.performClick()
-                    }
-                } catch (t: Throwable) {
-                    LiquidGlassLog.logErr("tabbar->app failed", t)
+            } else if (tabBar is Os3FloatingBar) {
+                val barLp = bar.getLayoutParams()
+                if (barLp is FrameLayout.LayoutParams) {
+                    barLp.height = 0
+                    bar.setLayoutParams(barLp)
                 }
             }
-            installRepeatClickRefresh(tabBar)
+            if (tabBar is LiquidGlassTabBar) {
+                installTintOverride()
+            }
+
+            val tabBarLp = if (tabBar is Os3FloatingBar) {
+                host.clipChildren = false
+                host.clipToPadding = false
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            } else {
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.FILL_HORIZONTAL)
+            }
+            host.addView(tabBar, host.getChildCount(), tabBarLp)
+            if (tabBar is Os3FloatingBar) {
+                installOs3InsetsSync(host)
+            }
+
+            when (tabBar) {
+                is Os3FloatingBar -> {
+                    tabBar.onTabSelectedListener =
+                        object : Os3FloatingBar.OnTabSelectedListener {
+                            override fun onTabSelected(index: Int) {
+                                handleTabSelected(tabBar, index)
+                            }
+                        }
+                }
+                is LiquidGlassTabBar -> {
+                    tabBar.onTabSelected = { index ->
+                        handleTabSelected(tabBar, index)
+                    }
+                    installRepeatClickRefresh(tabBar)
+                }
+            }
 
             val darkSeed = isAppNight(activity)
             sChromeLight = !darkSeed
-            applyTabBarOverLight(tabBar, darkSeed)
+            if (tabBar is LiquidGlassTabBar) {
+                applyTabBarOverLight(tabBar, darkSeed)
+            } else if (tabBar is Os3FloatingBar) {
+                tabBar.refreshTheme()
+            }
 
             mountCenterButton(activity, host, midTab, tips)
             if (!rebuildTabBar(tabBar)) {
@@ -1085,10 +1122,14 @@ object LiquidGlassInstaller {
                 return false
             }
 
-            placeCenterNow(host, tabBar, sCenterRefStatic, 0)
+            if (tabBar is Os3FloatingBar) {
+                layoutOs3Bar(host, tabBar, sCenterRefStatic)
+            } else if (tabBar is ViewGroup) {
+                placeCenterNow(host, tabBar, sCenterRefStatic, 0)
+            }
             applyBarGeometry()
 
-            if (tabBar !is MiuixGlassTabBar) {
+            if (tabBar is LiquidGlassTabBar && tabBar !is MiuixGlassTabBar) {
                 startBackdropMeter(tabBar)
             }
 
@@ -1101,15 +1142,52 @@ object LiquidGlassInstaller {
             (host as LiquidGlassHostLayout).setExternalRendererActive(true)
 
             LiquidGlassLog.log(Log.INFO,
-                if (tabBar is MiuixGlassTabBar)
-                    "renderer=MIUIX docked NavigationBar"
-                else
-                    "renderer=QWEA0 LiquidGlassTabBar (glass droplet selection)")
+                when {
+                    tabBar is Os3FloatingBar -> "renderer=MIUIX OS3 floating capsule"
+                    tabBar is MiuixGlassTabBar -> "renderer=MIUIX docked NavigationBar"
+                    else -> "renderer=QWEA0 LiquidGlassTabBar (glass droplet selection)"
+                })
             sTabBarActive = true
             return true
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("qwea0 tabbar unavailable", t)
             return false
+        }
+    }
+
+    private fun handleTabSelected(tabBar: View, index: Int) {
+        try {
+            if (sSearchTabIndex >= 0 && index == sSearchTabIndex) {
+                restoreTabSelection(tabBar)
+                if (!openSearchPage(tabBar.context)) {
+                    LiquidGlassLog.log(Log.WARN,
+                        "search-tab: openSearchPage failed, stay on current tab")
+                }
+                return
+            }
+            if (sSyncing || index < 0 || index >= sVisibleButtons.size) {
+                return
+            }
+            val rb = sVisibleButtons[index]
+            if (tabBar is Os3FloatingBar) {
+                if (rb != null) {
+                    rb.performClick()
+                }
+                val radio = sRadioBarRef.get()
+                if (radio != null) {
+                    syncTabBarSelection(tabBar, radio.getCheckedRadioButtonId())
+                }
+                return
+            }
+            val legacy = tabBar as? LiquidGlassTabBar ?: return
+            if (applyTabWidths(legacy.selectedIndex)) {
+                reanimateDroplet(legacy)
+            }
+            if (rb != null && !rb.isChecked()) {
+                rb.performClick()
+            }
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("tabbar->app failed", t)
         }
     }
 
@@ -1205,7 +1283,16 @@ object LiquidGlassInstaller {
         }
     }
 
-    private fun rebuildTabBar(tabBar: LiquidGlassTabBar): Boolean {
+    private fun rebuildTabBar(tabBar: LiquidGlassTabBar): Boolean =
+        rebuildTabBarInternal(tabBar)
+
+    private fun rebuildTabBar(tabBar: View): Boolean = when (tabBar) {
+        is Os3FloatingBar -> rebuildTabBarInternal(tabBar)
+        is LiquidGlassTabBar -> rebuildTabBarInternal(tabBar)
+        else -> false
+    }
+
+    private fun rebuildTabBarInternal(tabBar: View): Boolean {
         try {
             val bar = sRadioBarRef.get()
             val host = sHostRef
@@ -1273,13 +1360,15 @@ object LiquidGlassInstaller {
                     return false
                 }
                 val searchApplied = sSearchTabIndex >= 0
-                        && findTabsRow(tabBar, appliedCount) != null
+                        && hasTabRow(tabBar, appliedCount)
                 syncTopSearchIconVisibility(context, searchApplied)
                 return true
             }
 
-            val items: MutableList<LiquidGlassTabBar.TabItem> =
-                ArrayList(tokens.size)
+            val legacyItems: MutableList<LiquidGlassTabBar.TabItem>? =
+                if (tabBar is LiquidGlassTabBar) ArrayList(tokens.size) else null
+            val os3Items: MutableList<Os3FloatingBar.TabItem>? =
+                if (tabBar is Os3FloatingBar) ArrayList(tokens.size) else null
             val buttons = ArrayList<RadioButton?>(tokens.size)
             var nextSearchIndex = -1
             for (i in tokens.indices) {
@@ -1288,21 +1377,22 @@ object LiquidGlassInstaller {
                     if (searchDrawable == null) {
                         continue
                     }
-                    items.add(LiquidGlassTabBar.TabItem("搜索", searchDrawable))
+                    legacyItems?.add(LiquidGlassTabBar.TabItem("搜索", searchDrawable))
+                    os3Items?.add(Os3FloatingBar.TabItem("搜索", searchDrawable))
                     buttons.add(null)
-                    nextSearchIndex = items.size - 1
+                    nextSearchIndex = buttons.size - 1
                     continue
                 }
                 val rb = findButtonById(bar, token)
                 if (rb == null) {
                     continue
                 }
-                val icon = rb.getCompoundDrawables()[1]
-                icon?.mutate()
-                items.add(LiquidGlassTabBar.TabItem(rb.getText(), icon))
+                val icon = copyTabIcon(rb.getCompoundDrawables()[1])
+                legacyItems?.add(LiquidGlassTabBar.TabItem(rb.getText(), icon))
+                os3Items?.add(Os3FloatingBar.TabItem(rb.getText(), icon))
                 buttons.add(rb)
             }
-            if (items.isEmpty()) {
+            if (buttons.isEmpty()) {
                 LiquidGlassLog.log(Log.WARN, "tabbar: no items built, skip")
                 return false
             }
@@ -1315,7 +1405,11 @@ object LiquidGlassInstaller {
             sBuildSig = ""
             sSyncing = true
             try {
-                tabBar.setTabs(items)
+                if (tabBar is Os3FloatingBar) {
+                    tabBar.setTabs(os3Items ?: emptyList())
+                } else {
+                    (tabBar as LiquidGlassTabBar).setTabs(legacyItems ?: emptyList())
+                }
                 sVisibleButtons.clear()
                 sVisibleButtons.addAll(buttons)
                 sAppliedOrder.clear()
@@ -1331,17 +1425,23 @@ object LiquidGlassInstaller {
                         break
                     }
                 }
-                applyTabWidths(selected)
-                tabBar.selectedIndex = selected
-                applyTabBarOverLight(tabBar, !sChromeLight)
+                if (tabBar is Os3FloatingBar) {
+                    tabBar.selectedIndex = selected
+                    tabBar.refreshTheme()
+                } else {
+                    val legacy = tabBar as LiquidGlassTabBar
+                    applyTabWidths(selected)
+                    legacy.selectedIndex = selected
+                    applyTabBarOverLight(legacy, !sChromeLight)
+                }
                 tabBar.requestLayout()
 
                 val appliedCount = sVisibleButtons.size
                 val searchApplied = sSearchTabIndex >= 0
-                        && findTabsRow(tabBar, appliedCount) != null
+                        && hasTabRow(tabBar, appliedCount)
                 syncTopSearchIconVisibility(context, searchApplied)
                 if (searchApplied) {
-                    attachPanelEntryToSearchTab(tabBar, items.size)
+                    attachPanelEntryToSearchTab(tabBar, buttons.size)
                     if (context is Activity) {
                         attachTitleBarPanelEntry(context)
                     }
@@ -1351,10 +1451,14 @@ object LiquidGlassInstaller {
             }
             sBuildSig = nextSig
             val h2 = host
-            val t2 = tabBar
-            host.post { placeCenterNow(h2, t2, sCenterRefStatic, 0) }
+            if (tabBar is Os3FloatingBar) {
+                host.post { layoutOs3Bar(h2, tabBar, sCenterRefStatic) }
+            } else {
+                val t2 = tabBar as LiquidGlassTabBar
+                host.post { placeCenterNow(h2, t2, sCenterRefStatic, 0) }
+            }
             LiquidGlassLog.log(Log.INFO,
-                "glass tab bar rebuilt: tabs=" + items.size
+                "glass tab bar rebuilt: tabs=" + buttons.size
                         + " order=" + sAppliedOrder
                         + " publishHidden=" + publishHidden
                         + " searchInBar=" + (sSearchTabIndex >= 0))
@@ -1504,7 +1608,95 @@ object LiquidGlassInstaller {
 
     private fun hasGlassBar(): Boolean {
         val bar = sTabBarRef.get()
-        return bar is LiquidGlassTabBar
+        return bar is LiquidGlassTabBar || bar is Os3FloatingBar
+    }
+
+    private fun hasTabRow(bar: View, tabCount: Int): Boolean {
+        if (tabCount <= 0) {
+            return false
+        }
+        if (bar is Os3FloatingBar) {
+            return bar.tabCount == tabCount
+        }
+        return bar is ViewGroup && findTabsRow(bar, tabCount) != null
+    }
+
+    private fun copyTabIcon(source: Drawable?): Drawable? {
+        if (source == null) {
+            return null
+        }
+        val state = source.constantState
+        if (state != null) {
+            state.newDrawable()?.mutate()?.let { return it }
+        }
+        return IsolatedDrawable(source)
+    }
+
+    private class IsolatedDrawable(private val source: Drawable) : Drawable() {
+        private var mAlpha = 255
+        private var mTintList: ColorStateList? = null
+        private var mColorFilter: ColorFilter? = null
+        private val mPaint = Paint()
+        private val mSourceBounds = Rect()
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds ?: return
+            source.copyBounds(mSourceBounds)
+            val filter = mColorFilter ?: mTintList?.let { list ->
+                PorterDuffColorFilter(
+                    list.getColorForState(state, Color.TRANSPARENT),
+                    PorterDuff.Mode.SRC_IN
+                )
+            }
+            val save = if (filter != null || mAlpha != 255) {
+                mPaint.colorFilter = filter
+                mPaint.alpha = mAlpha
+                canvas.saveLayer(
+                    b.left.toFloat(), b.top.toFloat(),
+                    b.right.toFloat(), b.bottom.toFloat(), mPaint)
+            } else {
+                canvas.save()
+            }
+            try {
+                canvas.translate(b.left.toFloat(), b.top.toFloat())
+                if (mSourceBounds.width() > 0 && mSourceBounds.height() > 0) {
+                    canvas.scale(
+                        b.width().toFloat() / mSourceBounds.width(),
+                        b.height().toFloat() / mSourceBounds.height()
+                    )
+                }
+                canvas.translate(-mSourceBounds.left.toFloat(),
+                    -mSourceBounds.top.toFloat())
+                source.draw(canvas)
+            } finally {
+                canvas.restoreToCount(save)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            mAlpha = alpha
+            invalidateSelf()
+        }
+
+        override fun getAlpha(): Int = mAlpha
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            mColorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        override fun getColorFilter(): ColorFilter? = mColorFilter
+
+        override fun setTintList(tint: ColorStateList?) {
+            mTintList = tint
+            invalidateSelf()
+        }
+
+        override fun getOpacity(): Int = source.opacity
+
+        override fun getIntrinsicWidth(): Int = source.intrinsicWidth
+
+        override fun getIntrinsicHeight(): Int = source.intrinsicHeight
     }
 
     fun visibleTabLabels(): List<String> {
@@ -1622,7 +1814,7 @@ object LiquidGlassInstaller {
     }
 
     private fun attachPanelEntryToSearchTab(
-        tabBar: LiquidGlassTabBar, tabCount: Int
+        tabBar: View, tabCount: Int
     ) {
         if (tabBar.getContext() !is Activity || tabCount <= 1) {
             return
@@ -1633,11 +1825,18 @@ object LiquidGlassInstaller {
         }
         tabBar.post {
             try {
-                val row = findTabsRow(tabBar, tabCount)
-                if (row == null || row.getChildCount() == 0) {
-                    return@post
+                val last: View? = when (tabBar) {
+                    is Os3FloatingBar -> tabBar.tabViewAt(sSearchTabIndex)
+                    is LiquidGlassTabBar -> {
+                        val row = findTabsRow(tabBar, tabCount)
+                        if (row == null || row.getChildCount() == 0) {
+                            null
+                        } else {
+                            tabViewInRow(row, sSearchTabIndex)
+                        }
+                    }
+                    else -> null
                 }
-                val last = row.getChildAt(row.getChildCount() - 1)
                 if (last == null || java.lang.Boolean.TRUE == sGlassEntries[last]) {
                     return@post
                 }
@@ -1650,6 +1849,24 @@ object LiquidGlassInstaller {
                 LiquidGlassLog.logErr("search tab panel entry failed", t)
             }
         }
+    }
+
+    private fun tabViewInRow(row: ViewGroup, tabIndex: Int): View? {
+        if (tabIndex < 0) {
+            return null
+        }
+        var index = 0
+        for (i in 0 until row.getChildCount()) {
+            val child = row.getChildAt(i)
+            if (child !is LinearLayout) {
+                continue
+            }
+            if (index == tabIndex) {
+                return child
+            }
+            index++
+        }
+        return null
     }
 
     private fun findTabsRow(bar: ViewGroup, tabCount: Int): ViewGroup? {
@@ -1897,9 +2114,9 @@ object LiquidGlassInstaller {
         removeSearchVisibilityListener()
         val root = activity.window.decorView
         val listener = ViewTreeObserver.OnGlobalLayoutListener {
-            val tabBar = sTabBarRef.get() as? LiquidGlassTabBar
+            val tabBar = sTabBarRef.get()
             val searchApplied = sTabBarActive && tabBar != null && sSearchTabIndex >= 0
-                    && findTabsRow(tabBar, sVisibleButtons.size) != null
+                    && hasTabRow(tabBar, sVisibleButtons.size)
             syncTopSearchIconVisibility(activity, searchApplied)
         }
         sSearchVisibilityRoot = WeakReference(root)
@@ -1963,7 +2180,7 @@ object LiquidGlassInstaller {
         }
     }
 
-    private fun restoreTabSelection(tabBar: LiquidGlassTabBar) {
+    private fun restoreTabSelection(tabBar: View) {
         try {
             var selected = 0
             val bar = sRadioBarRef.get()
@@ -1979,11 +2196,16 @@ object LiquidGlassInstaller {
             }
             sSyncing = true
             try {
-                tabBar.selectedIndex = selected
+                when (tabBar) {
+                    is Os3FloatingBar -> tabBar.selectedIndex = selected
+                    is LiquidGlassTabBar -> tabBar.selectedIndex = selected
+                }
             } finally {
                 sSyncing = false
             }
-            applyTabWidths(selected)
+            if (tabBar is LiquidGlassTabBar) {
+                applyTabWidths(selected)
+            }
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("restore tab selection failed", t)
         }
@@ -2072,7 +2294,7 @@ object LiquidGlassInstaller {
     }
 
     private fun startTabVisibilitySync(bar: RadioGroup,
-                                       tabBar: LiquidGlassTabBar) {
+                                       tabBar: View) {
         val gen = sSyncGen
         bar.postDelayed(object : Runnable {
             override fun run() {
@@ -2096,12 +2318,16 @@ object LiquidGlassInstaller {
     }
 
     private fun syncPlusButton(bar: RadioGroup,
-                               tabBar: LiquidGlassTabBar): Boolean {
+                               tabBar: View): Boolean {
         return applyBarMode(bar, tabBar)
     }
 
     private fun applyBarMode(bar: RadioGroup,
-                             tabBar: LiquidGlassTabBar): Boolean {
+                             tabBar: View): Boolean {
+        if (tabBar is Os3FloatingBar) {
+            return applyOs3BarMode(bar, tabBar)
+        }
+        val legacy = tabBar as? LiquidGlassTabBar ?: return false
         val barV = sTabBarRef.get()
         val host = sHostRef
         val center = sCenterRefStatic
@@ -2124,8 +2350,8 @@ object LiquidGlassInstaller {
         }
         sLastTabs = visibleTabs
         val stableTabs = if (sStableTabs >= 0) sStableTabs else visibleTabs
-        val miuixDocked = tabBar is MiuixGlassTabBar
-        val publishHidden = readPublishHidden(tabBar.getContext())
+        val miuixDocked = legacy is MiuixGlassTabBar
+        val publishHidden = readPublishHidden(legacy.getContext())
         val circle: Boolean
         val wantHidden: Boolean
         if (miuixDocked) {
@@ -2148,29 +2374,15 @@ object LiquidGlassInstaller {
             wantHidden = !circle && (stableTabs % 2 == 1 || stableTabs == 0)
         }
         sCircleMode = circle
-        var changed = false
-        if (mid != null) {
-            val hiddenNow = mid.getVisibility() == View.GONE
-                    || allChildrenGone(mid)
-            if (circle || !wantHidden) {
-                if (hiddenNow) {
-                    mid.setVisibility(View.VISIBLE)
-                    restoreChildren(mid)
-                    changed = true
-                }
-            } else if (!hiddenNow) {
-                mid.setVisibility(View.GONE)
-                changed = true
-            }
-        }
+        var changed = setMidTabHidden(mid, !circle && wantHidden)
         sPlusHidden = wantHidden
         applyBarSideMargins(host)
-        if (tabBar.getChildCount() == 0
-            || tabBar.getChildAt(0) !is ViewGroup
+        if (legacy.getChildCount() == 0
+            || legacy.getChildAt(0) !is ViewGroup
         ) {
             return true
         }
-        val row = tabBar.getChildAt(0) as ViewGroup
+        val row = legacy.getChildAt(0) as ViewGroup
         var hasGap = false
         for (i in 0 until row.getChildCount()) {
             if (row.getChildAt(i) is Space) {
@@ -2180,7 +2392,7 @@ object LiquidGlassInstaller {
         }
         val wantGap = !circle && !wantHidden
         if (wantGap && !hasGap) {
-            insertCenterGap(tabBar.getContext(), tabBar)
+            insertCenterGap(legacy.getContext(), legacy)
             changed = true
         } else if (!wantGap && hasGap) {
             for (i in row.getChildCount() - 1 downTo 0) {
@@ -2206,7 +2418,7 @@ object LiquidGlassInstaller {
         val tabLayoutChanged = applyTabWidths()
         changed = changed or tabLayoutChanged
         if (tabLayoutChanged) {
-            reanimateDroplet(tabBar)
+            reanimateDroplet(legacy)
         }
         if (circle) {
             var glass = sGlassCircleRef?.get()
@@ -2214,7 +2426,7 @@ object LiquidGlassInstaller {
                 glass = null
             }
             if (glass == null && center is ViewGroup) {
-                glass = buildGlassCircle(tabBar.getContext())
+                glass = buildGlassCircle(legacy.getContext())
                 if (glass != null) {
                     sGlassCircleRef = WeakReference(glass)
                     center.addView(glass, 0,
@@ -2270,10 +2482,209 @@ object LiquidGlassInstaller {
         }
         if (!circle) {
             host.post {
-                placeCenterNow(host, tabBar, center, 0)
+                placeCenterNow(host, legacy, center, 0)
             }
         }
         return changed
+    }
+
+    private fun applyOs3BarMode(bar: RadioGroup,
+                                tabBar: Os3FloatingBar): Boolean {
+        try {
+            val host = sHostRef ?: return false
+            val center = sCenterRefStatic
+            var visibleTabs = 0
+            for (i in 0 until bar.getChildCount()) {
+                val c = bar.getChildAt(i)
+                if (c is RadioButton && c.getVisibility() == View.VISIBLE) {
+                    visibleTabs++
+                }
+            }
+            if (visibleTabs == sLastTabs) {
+                sStableTabs = visibleTabs
+            }
+            sLastTabs = visibleTabs
+            val stableTabs = if (sStableTabs >= 0) sStableTabs else visibleTabs
+            val publishHidden = readPublishHidden(tabBar.getContext())
+            val wantHidden = publishHidden || stableTabs % 2 == 1 || stableTabs == 0
+            sCircleMode = false
+            var changed = setMidTabHidden(sMidTabRef.get(), wantHidden)
+            sPlusHidden = wantHidden
+            applyBarSideMargins(host)
+            if (center != null) {
+                val wantVis = if (wantHidden) View.GONE else View.VISIBLE
+                if (center.getVisibility() != wantVis) {
+                    center.setVisibility(wantVis)
+                    changed = true
+                }
+            }
+            changed = layoutOs3Bar(host, tabBar, center) or changed
+            if (changed) {
+                host.requestLayout()
+            }
+            return changed
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("os3 bar mode failed", t)
+            return false
+        }
+    }
+
+    private fun setMidTabHidden(mid: View?, hide: Boolean): Boolean {
+        if (mid == null) {
+            return false
+        }
+        val hiddenNow = mid.getVisibility() == View.GONE || allChildrenGone(mid)
+        if (!hide) {
+            if (hiddenNow) {
+                mid.setVisibility(View.VISIBLE)
+                restoreChildren(mid)
+                return true
+            }
+            return false
+        }
+        if (!hiddenNow) {
+            mid.setVisibility(View.GONE)
+            return true
+        }
+        return false
+    }
+
+    private fun layoutOs3Bar(host: ViewGroup, bar: Os3FloatingBar,
+                             center: View?): Boolean {
+        try {
+            val den = host.getResources().getDisplayMetrics().density
+            sDensity = den
+            var available = host.getWidth()
+            if (available <= 0) {
+                val parent = host.getParent() as? View
+                available = if (parent != null && parent.getWidth() > 0) {
+                    parent.getWidth()
+                } else {
+                    host.getResources().getDisplayMetrics().widthPixels
+                }
+            }
+            val showPlus = center != null && !sPlusHidden
+                    && center.getVisibility() != View.GONE
+            val rtl = host.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL
+            val layout = Os3FloatingMetrics.computeLayout(
+                available, bar.tabCount, showPlus, den, rtl)
+            val barLp = bar.getLayoutParams() as? FrameLayout.LayoutParams
+                ?: FrameLayout.LayoutParams(0, 0)
+            var changed = false
+            val barGravity = Gravity.TOP or Gravity.LEFT
+            if (barLp.width != layout.barWidthPx
+                || barLp.height != layout.barHeightPx
+                || barLp.leftMargin != layout.barLeftPx
+                || barLp.topMargin != 0
+                || barLp.gravity != barGravity
+            ) {
+                barLp.width = layout.barWidthPx
+                barLp.height = layout.barHeightPx
+                barLp.leftMargin = layout.barLeftPx
+                barLp.topMargin = 0
+                barLp.gravity = barGravity
+                bar.setLayoutParams(barLp)
+                changed = true
+            }
+            if (showPlus && center != null) {
+                val centerLp = center.getLayoutParams() as? FrameLayout.LayoutParams
+                    ?: FrameLayout.LayoutParams(0, 0)
+                if (centerLp.width != layout.plusSizePx
+                    || centerLp.height != layout.plusSizePx
+                    || centerLp.leftMargin != layout.plusLeftPx
+                    || centerLp.topMargin != layout.plusTopPx
+                    || centerLp.gravity != barGravity
+                ) {
+                    centerLp.width = layout.plusSizePx
+                    centerLp.height = layout.plusSizePx
+                    centerLp.leftMargin = layout.plusLeftPx
+                    centerLp.topMargin = layout.plusTopPx
+                    centerLp.gravity = barGravity
+                    center.setLayoutParams(centerLp)
+                    changed = true
+                }
+            }
+            return changed
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("os3 bar layout failed", t)
+            return false
+        }
+    }
+
+    private fun applyOs3HostPadding(host: ViewGroup) {
+        val target = computeOs3BottomPadding(host)
+        if (host.getPaddingBottom() != target) {
+            host.setPadding(host.getPaddingLeft(), host.getPaddingTop(),
+                host.getPaddingRight(), target)
+        }
+        sBasePadBottom = target
+    }
+
+    private fun installOs3InsetsSync(host: ViewGroup) {
+        removeOs3InsetsSync()
+        val root = host.getParent() as? View ?: return
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            val tabBar = sTabBarRef.get() as? Os3FloatingBar
+            if (sHostRef === host && tabBar != null) {
+                try {
+                    applyOs3HostPadding(host)
+                    layoutOs3Bar(host, tabBar, sCenterRefStatic)
+                } catch (t: Throwable) {
+                    LiquidGlassLog.logErr("os3 insets refresh failed", t)
+                }
+            }
+        }
+        sOs3InsetRoot = WeakReference(root)
+        sOs3InsetListener = listener
+        root.getViewTreeObserver().addOnGlobalLayoutListener(listener)
+    }
+
+    private fun removeOs3InsetsSync() {
+        val root = sOs3InsetRoot?.get()
+        val listener = sOs3InsetListener
+        sOs3InsetRoot = null
+        sOs3InsetListener = null
+        if (root == null || listener == null) {
+            return
+        }
+        try {
+            val vto = root.getViewTreeObserver()
+            if (vto.isAlive) {
+                vto.removeOnGlobalLayoutListener(listener)
+            }
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    private fun computeOs3BottomPadding(host: View): Int {
+        val den = host.getResources().getDisplayMetrics().density
+        val gap = Math.round(Os3FloatingMetrics.NAV_GAP_DP * den)
+        try {
+            val parent = host.getParent() as? ViewGroup
+            val root = parent ?: host
+            val wi = root.getRootWindowInsets() ?: return gap
+            val navRaw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                wi.getInsets(WindowInsets.Type.navigationBars()).bottom
+            } else {
+                wi.getSystemWindowInsetBottom()
+            }
+            if (navRaw <= 0) {
+                return gap
+            }
+            val activity = activityOf(host.getContext())
+            val realBottom = if (activity != null) getRealDisplayBottom(activity) else 0
+            val belowRoot = if (root.getHeight() > 0 && realBottom > 0) {
+                val loc = IntArray(2)
+                root.getLocationOnScreen(loc)
+                Math.max(0, realBottom - (loc[1] + root.getHeight()))
+            } else {
+                0
+            }
+            return Os3FloatingMetrics.computeBottomPaddingPx(
+                navRaw, belowRoot, if (parent != null) parent.getPaddingBottom() else 0, den)
+        } catch (t: Throwable) {
+            return gap
+        }
     }
 
     private fun fitVisibleTabsEffective(visibleTabs: Int): Boolean {
@@ -2356,6 +2767,9 @@ object LiquidGlassInstaller {
 
     private fun applyTabWidths(): Boolean {
         val barV = sTabBarRef.get()
+        if (barV is Os3FloatingBar) {
+            return false
+        }
         val selected = if (barV is LiquidGlassTabBar) {
             barV.selectedIndex
         } else {
@@ -2368,7 +2782,8 @@ object LiquidGlassInstaller {
         var changed = false
         try {
             val barV = sTabBarRef.get()
-            if (barV !is ViewGroup
+            if (barV is Os3FloatingBar
+                || barV !is ViewGroup
                 || barV.getChildCount() == 0
                 || barV.getChildAt(0) !is ViewGroup
             ) {
@@ -2925,7 +3340,7 @@ object LiquidGlassInstaller {
                 return
             }
             val v = sTabBarRef.get()
-            if (v is LiquidGlassTabBar) {
+            if (v is LiquidGlassTabBar || v is Os3FloatingBar) {
                 rebuildTabBar(v)
             }
         } catch (ignored: Throwable) {
@@ -3290,6 +3705,18 @@ object LiquidGlassInstaller {
             val den = if (sDensity > 0) sDensity else 3f
             val hDp = GlassConfig.barHeightDp
             val miuixDocked = barV is MiuixGlassTabBar
+            if (barV is Os3FloatingBar) {
+                applyBarSideMargins(host)
+                applyOs3HostPadding(host)
+                val radio = sRadioBarRef.get()
+                if (radio != null) {
+                    applyBarMode(radio, barV)
+                } else {
+                    layoutOs3Bar(host, barV, center)
+                }
+                host.requestLayout()
+                return
+            }
             val blp = barV.getLayoutParams() as FrameLayout.LayoutParams
             blp.height = if (miuixDocked || hDp <= 0) {
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -3445,7 +3872,7 @@ object LiquidGlassInstaller {
             val wrapper = RadioGroup.OnCheckedChangeListener { group, checkedId ->
                 original?.onCheckedChanged(group, checkedId)
                 try {
-                    extra.onChecked(group, checkedId)
+                    extra.onChecked(group, group.getCheckedRadioButtonId())
                 } catch (ignored: Throwable) {
                 }
             }
@@ -3501,19 +3928,32 @@ object LiquidGlassInstaller {
     }
 
     private fun setupTabSelectionSync(bar: RadioGroup,
-                                      tabBar: LiquidGlassTabBar) {
+                                      tabBar: View) {
         wrapCheckedListener(bar) { _, checkedId ->
             syncTopSearchIconVisibility(tabBar.context, sSearchTabIndex >= 0
-                    && findTabsRow(tabBar, sVisibleButtons.size) != null)
-            for (i in sVisibleButtons.indices) {
-                val rb = sVisibleButtons[i]
-                if (rb != null && rb.getId() == checkedId
-                    && tabBar.selectedIndex != i
-                ) {
-                    prepareSelectionLayout(tabBar, i)
-                    tabBar.selectedIndex = i
-                    break
+                    && hasTabRow(tabBar, sVisibleButtons.size))
+            syncTabBarSelection(tabBar, checkedId)
+        }
+    }
+
+    private fun syncTabBarSelection(tabBar: View, checkedId: Int) {
+        for (i in sVisibleButtons.indices) {
+            val rb = sVisibleButtons[i]
+            if (rb != null && rb.getId() == checkedId) {
+                when (tabBar) {
+                    is Os3FloatingBar -> {
+                        if (tabBar.selectedIndex != i) {
+                            tabBar.selectedIndex = i
+                        }
+                    }
+                    is LiquidGlassTabBar -> {
+                        if (tabBar.selectedIndex != i) {
+                            prepareSelectionLayout(tabBar, i)
+                            tabBar.selectedIndex = i
+                        }
+                    }
                 }
+                break
             }
         }
     }
@@ -3529,6 +3969,9 @@ object LiquidGlassInstaller {
 
     @Volatile
     private var sCenterRefStatic: View? = null
+
+    private var sOs3InsetRoot: WeakReference<View>? = null
+    private var sOs3InsetListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private val EMPTY_MID_REF: WeakReference<View> =
         WeakReference<View>(null)
 
