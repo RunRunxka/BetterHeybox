@@ -246,8 +246,8 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
             val tabWidth = contentWidth.toFloat() / count
             val left = paddingLeft + tabWidth * mSelected
             val right = paddingLeft + tabWidth * (mSelected + 1)
-            val top = paddingTop
-            val bottom = top + mIndicatorHeightPx
+            val top = paddingTop.toFloat()
+            val bottom = top + mIndicatorHeightPx.toFloat()
             val radius = min(right - left, bottom - top) / 2f
             mIndicatorRect.set(left, top, right, bottom)
             mIndicatorPaint.color = mColors.indicatorColor
