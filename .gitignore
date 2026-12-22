@@ -9,8 +9,6 @@ app/obj/
 **/bin/
 **/obj/
 
-app/src/test/
-
 local.properties
 .kotlin/
 

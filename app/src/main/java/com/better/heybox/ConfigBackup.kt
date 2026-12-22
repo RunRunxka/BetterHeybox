@@ -76,6 +76,16 @@ object ConfigBackup {
         App.KEY_WATCH_PUSH_CUSTOM
     )
 
+    // 旧版（尚无 OS3 开关）完整底栏/玻璃样式布尔键集合，用于识别旧版底栏备份
+    private val LEGACY_BOTTOM_BAR_KEYS = arrayOf(
+        App.KEY_LIQUID_GLASS,
+        App.KEY_MIUIX_BOTTOM_BAR,
+        App.KEY_GLASS_IMMERSIVE,
+        App.KEY_GLASS_ADAPTIVE,
+        App.KEY_GLASS_FIT_TABS,
+        App.KEY_GLASS_SEARCH_IN_BAR
+    )
+
     private val RESTART_KEYS = arrayOf(
         App.KEY_BLOCK_BOTTOM_TAB_UPDATE,
         App.KEY_HIDE_TAB_HOME,
@@ -149,8 +159,8 @@ object ConfigBackup {
                     }
                 }
             }
-            // 旧版本备份不含 OS3 悬浮开关：按默认关闭恢复，避免保留导入前残留的开启状态
-            if (!os3FloatingPresent) {
+            // 旧版本底栏备份不含 OS3 悬浮开关：按默认关闭恢复，避免保留导入前残留的开启状态
+            if (!os3FloatingPresent && isLegacyBottomBarBackup(booleans)) {
                 booleanWriter.write(App.KEY_GLASS_OS3_FLOATING_BAR, false)
             }
             val strings = root.optJSONObject(KEY_STRINGS)
@@ -168,6 +178,18 @@ object ConfigBackup {
             Logs.e(TAG, "导入配置解析失败: $e")
             null
         }
+    }
+
+    private fun isLegacyBottomBarBackup(booleans: JSONObject?): Boolean {
+        if (booleans == null) {
+            return false
+        }
+        for (key in LEGACY_BOTTOM_BAR_KEYS) {
+            if (!booleans.has(key)) {
+                return false
+            }
+        }
+        return true
     }
 
     private fun isRestartKey(key: String): Boolean {

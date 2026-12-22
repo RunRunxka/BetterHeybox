@@ -173,7 +173,9 @@ object LiquidGlassInstaller {
         val decor = activity.getWindow().getDecorView()
         decor.post {
             try {
-                if (activity.isFinishing() || activity.isDestroyed()) {
+                if (sMainRef?.get() !== activity
+                    || activity.isFinishing() || activity.isDestroyed()
+                ) {
                     return@post
                 }
                 applyImmersive(activity)
@@ -192,6 +194,9 @@ object LiquidGlassInstaller {
                         "root view " + ID_ROOT + " not found, retry in 200ms")
                     val gen = sSyncGen
                     decor.postDelayed({
+                        if (sMainRef?.get() !== activity) {
+                            return@postDelayed
+                        }
                         if (!activity.isFinishing() && !activity.isDestroyed()
                             && gen == sSyncGen && isGlassEnabled(activity)
                         ) {
@@ -339,28 +344,57 @@ object LiquidGlassInstaller {
         sSyncGen++
         cancelGlassAnimators()
         releaseGlassListeners(snap)
+        clearSnapshotGlobalRefs(snap)
         InWindowTipWatcher.stop()
         resetGlassState()
         sSnapshot = null
         LiquidGlassLog.log(Log.INFO, "discarded glass snapshot of destroyed activity")
     }
 
-    private fun releaseGlassListeners(snap: BarSnapshot) {
+    /**
+     * 销毁的 Activity 无法再重试移除监听，清空与该快照对应的全局引用，
+     * 避免释放失败后旧监听/包装器残留到下一次安装。
+     */
+    private fun clearSnapshotGlobalRefs(snap: BarSnapshot) {
+        sWrappedListener = null
+        sOriginalCheckedListener = null
+        sMidPreDraw = null
+        val searchRoot = sSearchVisibilityRoot.get()
+        val decor = snap.activity.window?.decorView
+        if (searchRoot == null || decor == null || searchRoot === decor) {
+            sSearchVisibilityRoot.clear()
+            sSearchVisibilityListener = null
+        }
+        if (sMainRef?.get() === snap.activity) {
+            sMainRef = null
+        }
+    }
+
+    private fun releaseGlassListeners(snap: BarSnapshot): Boolean {
+        var ok = true
         try {
-            unwrapCheckedListener(snap.bar.view as ViewGroup)
+            if (!unwrapCheckedListener(snap.bar.view as ViewGroup)) {
+                ok = false
+            }
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("release checked listener failed", t)
+            ok = false
         }
         try {
-            removeMidPreDraw(snap.midTab?.view)
+            if (!removeMidPreDraw(snap.midTab?.view)) {
+                ok = false
+            }
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("release mid tab listener failed", t)
+            ok = false
         }
         try {
             removeSearchVisibilityListener()
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("release search listener failed", t)
+            ok = false
         }
+        return ok
     }
 
     /**
@@ -373,8 +407,7 @@ object LiquidGlassInstaller {
         val barSnap = snap.bar
         val tipsSnap = snap.tips
         val midSnap = snap.midTab
-        releaseGlassListeners(snap)
-        var ok = true
+        var ok = releaseGlassListeners(snap)
         val contentSnap = snap.content
         if (contentSnap != null && contentSnap.ruleModified) {
             try {
@@ -820,21 +853,30 @@ object LiquidGlassInstaller {
                         attached = true
                         root.getViewTreeObserver()
                             .removeOnGlobalLayoutListener(this)
-                        if (gen != sSyncGen) {
+                        if (gen != sSyncGen || sHostRef !== host) {
                             return
                         }
-                        host.attach()
-                        applyImmersive(activity)
-                        if (!sTabBarActive) {
-                            setupTabPopAnimation(bar)
+                        try {
+                            host.attach()
+                            applyImmersive(activity)
+                            if (!sTabBarActive) {
+                                setupTabPopAnimation(bar)
+                            }
+                            InWindowTipWatcher.start(activity)
+                            LiquidGlassLog.log(Log.INFO,
+                                "liquid glass installed: hostW=" + host.getWidth() +
+                                        " hostH=" + host.getHeight() +
+                                        " navPad=" + navPad +
+                                        " barH=" + bar.getHeight() +
+                                        " children=" + host.getChildCount())
+                        } catch (t: Throwable) {
+                            LiquidGlassLog.logErr(
+                                "deferred glass attach failed, restoring original bar layout", t)
+                            if (!restoreOriginalLayout(snap)) {
+                                LiquidGlassLog.log(Log.WARN,
+                                    "deferred attach rollback incomplete, restore snapshot retained")
+                            }
                         }
-                        InWindowTipWatcher.start(activity)
-                        LiquidGlassLog.log(Log.INFO,
-                            "liquid glass installed: hostW=" + host.getWidth() +
-                                    " hostH=" + host.getHeight() +
-                                    " navPad=" + navPad +
-                                    " barH=" + bar.getHeight() +
-                                    " children=" + host.getChildCount())
                     }
                 })
         } catch (t: Throwable) {
@@ -3398,58 +3440,64 @@ object LiquidGlassInstaller {
             val f = RadioGroup::class.java
                 .getDeclaredField("mOnCheckedChangeListener")
             f.setAccessible(true)
-            val original = f.get(bar)
-            sOriginalCheckedListener =
-                if (original is RadioGroup.OnCheckedChangeListener) {
-                    original
-                } else {
-                    null
-                }
+            val raw = f.get(bar)
+            val original = if (raw is RadioGroup.OnCheckedChangeListener) raw else null
             val wrapper = RadioGroup.OnCheckedChangeListener { group, checkedId ->
-                sOriginalCheckedListener?.onCheckedChanged(group, checkedId)
+                original?.onCheckedChanged(group, checkedId)
                 try {
                     extra.onChecked(group, checkedId)
                 } catch (ignored: Throwable) {
                 }
             }
-            sWrappedListener = wrapper
             bar.setOnCheckedChangeListener(wrapper)
+            sWrappedListener = wrapper
+            sOriginalCheckedListener = original
         } catch (t: Throwable) {
             LiquidGlassLog.log(Log.WARN,
                 "checked listener wrap unavailable: " + t)
         }
     }
 
-    private fun unwrapCheckedListener(barView: ViewGroup?) {
-        if (barView !is RadioGroup
-            || sWrappedListener == null
-        ) {
-            return
+    private fun unwrapCheckedListener(barView: ViewGroup?): Boolean {
+        val wrapped = sWrappedListener
+        if (wrapped == null) {
+            return true
         }
-        val bar = barView
-        try {
+        if (barView !is RadioGroup) {
+            return false
+        }
+        return try {
             val f = RadioGroup::class.java
                 .getDeclaredField("mOnCheckedChangeListener")
             f.setAccessible(true)
-            if (f.get(bar) === sWrappedListener) {
-                bar.setOnCheckedChangeListener(sOriginalCheckedListener)
+            if (f.get(barView) === wrapped) {
+                barView.setOnCheckedChangeListener(sOriginalCheckedListener)
             }
-        } catch (ignored: Throwable) {
+            sWrappedListener = null
+            sOriginalCheckedListener = null
+            true
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("restore checked listener failed", t)
+            false
         }
-        sWrappedListener = null
-        sOriginalCheckedListener = null
     }
 
-    private fun removeMidPreDraw(midTab: View?) {
+    private fun removeMidPreDraw(midTab: View?): Boolean {
         val listener = sMidPreDraw
-        if (midTab == null || listener == null) {
-            return
+        if (listener == null) {
+            return true
         }
-        try {
+        if (midTab == null) {
+            return false
+        }
+        return try {
             midTab.getViewTreeObserver().removeOnPreDrawListener(listener)
-        } catch (ignored: Throwable) {
+            sMidPreDraw = null
+            true
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("restore mid tab listener failed", t)
+            false
         }
-        sMidPreDraw = null
     }
 
     private fun setupTabSelectionSync(bar: RadioGroup,

@@ -74,6 +74,26 @@ android {
             excludes += "**"
         }
     }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        // Robolectric 官方在 JDK 17+ 下要求的 --add-opens 集合：
+        // https://robolectric.org/getting-started/ （java.base 供沙箱反射访问
+        // JDK 内部类，java.desktop 供字体，jdk.compiler 供编译相关反射）。
+        unitTests.all {
+            it.jvmArgs(
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                "--add-opens=java.base/java.util=ALL-UNNAMED",
+                "--add-opens=java.base/java.io=ALL-UNNAMED",
+                "--add-opens=java.base/java.net=ALL-UNNAMED",
+                "--add-opens=java.base/java.security=ALL-UNNAMED",
+                "--add-opens=java.base/java.text=ALL-UNNAMED",
+                "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED",
+                "--add-opens=java.desktop/java.awt.font=ALL-UNNAMED",
+                "--add-opens=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED"
+            )
+        }
+    }
 }
 
 dependencies {
@@ -90,4 +110,5 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
 }

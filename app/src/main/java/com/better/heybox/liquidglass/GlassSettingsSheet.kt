@@ -213,7 +213,6 @@ object GlassSettingsSheet {
                 textPrimary, textSecondary, accent, density
             ) { _, isChecked ->
                 HeyboxPrefs.setBoolean(App.KEY_GLASS_OS3_FLOATING_BAR, isChecked)
-                LiquidGlassInstaller.applyGlassStyle(activity)
             }
         )
         return modeCard
