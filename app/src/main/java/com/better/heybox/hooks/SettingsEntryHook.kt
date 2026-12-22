@@ -58,6 +58,8 @@ import com.better.heybox.MainModule
 import com.better.heybox.log.LogWriterStats
 import com.better.heybox.PreferenceReceiver
 import com.better.heybox.ThemeUtils
+import com.better.heybox.liquidglass.BottomBarMode
+import com.better.heybox.liquidglass.GlassConfig
 import com.better.heybox.liquidglass.GlassSettingsSheet
 import com.better.heybox.liquidglass.LiquidGlassInstaller
 import com.better.heybox.util.EmojiTextRenderer
@@ -1360,7 +1362,9 @@ class SettingsEntryHook(private val module: MainModule) {
                     ) {
                         MessageRedDotHook.refresh()
                     }
-                    if (App.KEY_LIQUID_GLASS == def.key ||
+                    if (App.KEY_GLASS_OS3_FLOATING_BAR == def.key) {
+                        LiquidGlassInstaller.applyGlassStyle(activity)
+                    } else if (App.KEY_LIQUID_GLASS == def.key ||
                         App.KEY_MIUIX_BOTTOM_BAR == def.key
                     ) {
                         if (isChecked) {
@@ -1689,10 +1693,11 @@ class SettingsEntryHook(private val module: MainModule) {
     }
 
     private fun selectedBottomBarStyle(activity: Activity): Int {
-        if (LiquidGlassInstaller.isMiuixEnabled(activity)) {
-            return 2
+        return when (GlassConfig.resolveBottomBarMode(activity)) {
+            BottomBarMode.MIUIX_CLASSIC, BottomBarMode.MIUIX_OS3 -> 2
+            BottomBarMode.LIQUID_GLASS -> 1
+            BottomBarMode.CLASSIC -> 0
         }
-        return if (LiquidGlassInstaller.isLiquidGlassEnabled(activity)) 1 else 0
     }
 
     private fun showBottomBarStyleDialog(activity: Activity) {
@@ -3325,9 +3330,11 @@ class SettingsEntryHook(private val module: MainModule) {
     private fun resetLiquidGlassSettings(activity: Activity) {
         HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, true)
         HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false)
+        HeyboxPrefs.setBoolean(App.KEY_GLASS_OS3_FLOATING_BAR, false)
         HeyboxPrefs.setBoolean(App.KEY_GLASS_IMMERSIVE, true)
         module.onSettingChanged(App.KEY_LIQUID_GLASS)
         module.onSettingChanged(App.KEY_MIUIX_BOTTOM_BAR)
+        module.onSettingChanged(App.KEY_GLASS_OS3_FLOATING_BAR)
         module.onSettingChanged(App.KEY_GLASS_IMMERSIVE)
         HeyboxPrefs.setBoolean(App.KEY_GLASS_ADAPTIVE, true)
         HeyboxPrefs.setString(App.KEY_GLASS_DARK_COLOR, "#000000")
@@ -5320,6 +5327,17 @@ class SettingsEntryHook(private val module: MainModule) {
             )
         }
         if (miuix) {
+            rows.add(
+                SwitchDef(
+                    "OS3 悬浮底栏",
+                    if (GlassConfig.isOs3FloatingAvailable()) {
+                        "悬浮胶囊式底栏"
+                    } else {
+                        "悬浮胶囊式底栏；当前版本暂未启用，开启后仍按经典样式显示"
+                    },
+                    App.KEY_GLASS_OS3_FLOATING_BAR, false, false
+                )
+            )
             rows.add(
                 SwitchDef(
                     "MIUIX 样式说明",

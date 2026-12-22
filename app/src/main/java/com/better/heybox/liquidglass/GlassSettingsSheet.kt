@@ -42,7 +42,7 @@ object GlassSettingsSheet {
 
     @JvmStatic
     fun show(activity: Activity) {
-        show(activity, LiquidGlassInstaller.isMiuixEnabled(activity))
+        show(activity, GlassConfig.resolveBottomBarMode(activity).isMiuix)
     }
 
     @JvmStatic
@@ -128,6 +128,12 @@ object GlassSettingsSheet {
                         activity, textPrimary, textSecondary, accent, divider, cardBg, density
                     )
                 )
+                content.addView(sectionLabel(activity, "MIUIX 底栏样式", textSecondary, density))
+                content.addView(
+                    buildMiuixModeCard(
+                        activity, textPrimary, textSecondary, accent, cardBg, density
+                    )
+                )
             } else {
                 content.addView(sectionLabel(activity, "开关", textSecondary, density))
                 content.addView(
@@ -188,6 +194,29 @@ object GlassSettingsSheet {
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("glass settings sheet failed", t)
         }
+    }
+
+    private fun buildMiuixModeCard(
+        activity: Activity, textPrimary: Int, textSecondary: Int,
+        accent: Int, cardBg: Int, density: Float
+    ): LinearLayout {
+        val modeCard = card(activity, cardBg, density)
+        val desc = if (GlassConfig.isOs3FloatingAvailable()) {
+            "悬浮胶囊式底栏，与经典贴底样式二选一"
+        } else {
+            "悬浮胶囊式底栏；当前版本暂未启用，开启后仍按经典样式显示"
+        }
+        modeCard.addView(
+            switchRow(
+                activity, "OS3 悬浮底栏", desc,
+                GlassConfig.isOs3FloatingPrefEnabled(activity),
+                textPrimary, textSecondary, accent, density
+            ) { _, isChecked ->
+                HeyboxPrefs.setBoolean(App.KEY_GLASS_OS3_FLOATING_BAR, isChecked)
+                LiquidGlassInstaller.applyGlassStyle(activity)
+            }
+        )
+        return modeCard
     }
 
     private fun buildMiuixOverviewCard(

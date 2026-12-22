@@ -2,8 +2,27 @@ package com.better.heybox.liquidglass
 
 import android.content.Context
 import android.graphics.Color
+import android.os.Build
 import com.better.heybox.App
 import com.better.heybox.HeyboxPrefs
+
+/** 当前生效的底栏模式，统一由 [GlassConfig.resolveBottomBarMode] 解析。 */
+internal enum class BottomBarMode {
+    /** 小黑盒原版底栏 */
+    CLASSIC,
+
+    /** 液态玻璃底栏 */
+    LIQUID_GLASS,
+
+    /** MIUIX 经典贴底底栏 */
+    MIUIX_CLASSIC,
+
+    /** MIUIX OS3 悬浮底栏 */
+    MIUIX_OS3;
+
+    val isMiuix: Boolean
+        get() = this == MIUIX_CLASSIC || this == MIUIX_OS3
+}
 
 internal object GlassConfig {
 
@@ -50,6 +69,50 @@ internal object GlassConfig {
     @JvmField @Volatile var tabSelectAlphaPct = DEFAULT_TAB_SELECT_ALPHA
 
     @JvmField @Volatile var tabOrder = ""
+
+    /**
+     * PR 1 尚未实现 OS3 悬浮视图渲染（计划在 PR 2 落地），
+     * 此处固定返回 false，使已打开的 OS3 偏好安全降级到经典 MIUIX 底栏。
+     */
+    private const val OS3_FLOATING_RENDERER_READY = false
+
+    @JvmStatic
+    fun isOs3FloatingAvailable(): Boolean =
+        OS3_FLOATING_RENDERER_READY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+    @JvmStatic
+    fun isOs3FloatingPrefEnabled(ctx: Context?): Boolean =
+        readPrefBoolean(ctx, App.KEY_GLASS_OS3_FLOATING_BAR)
+
+    /**
+     * 统一的当前底栏模式判断：先看 MIUIX 开关（其下再区分经典 / OS3 悬浮），
+     * 其余情况由液态玻璃开关决定，缺省回落到原版。
+     */
+    @JvmStatic
+    fun resolveBottomBarMode(ctx: Context?): BottomBarMode {
+        if (readPrefBoolean(ctx, App.KEY_MIUIX_BOTTOM_BAR)) {
+            return if (isOs3FloatingPrefEnabled(ctx) && isOs3FloatingAvailable()) {
+                BottomBarMode.MIUIX_OS3
+            } else {
+                BottomBarMode.MIUIX_CLASSIC
+            }
+        }
+        return if (readPrefBoolean(ctx, App.KEY_LIQUID_GLASS)) {
+            BottomBarMode.LIQUID_GLASS
+        } else {
+            BottomBarMode.CLASSIC
+        }
+    }
+
+    private fun readPrefBoolean(ctx: Context?, key: String): Boolean {
+        val def = App.booleanDefaults[key] ?: false
+        return try {
+            if (ctx != null) HeyboxPrefs.init(ctx)
+            HeyboxPrefs.getBoolean(key, def)
+        } catch (t: Throwable) {
+            def
+        }
+    }
 
     @JvmStatic
     fun darkTint(): Int = compose(darkColor, darkAlphaPct)

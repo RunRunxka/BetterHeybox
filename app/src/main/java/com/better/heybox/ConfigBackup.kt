@@ -134,16 +134,24 @@ object ConfigBackup {
             var count = 0
             var restartRequired = false
             val booleans = root.optJSONObject(KEY_BOOLEANS)
+            var os3FloatingPresent = false
             if (booleans != null) {
                 for (key in BOOLEAN_KEYS) {
                     if (booleans.has(key)) {
                         booleanWriter.write(key, booleans.optBoolean(key))
                         count++
+                        if (App.KEY_GLASS_OS3_FLOATING_BAR == key) {
+                            os3FloatingPresent = true
+                        }
                         if (isRestartKey(key)) {
                             restartRequired = true
                         }
                     }
                 }
+            }
+            // 旧版本备份不含 OS3 悬浮开关：按默认关闭恢复，避免保留导入前残留的开启状态
+            if (!os3FloatingPresent) {
+                booleanWriter.write(App.KEY_GLASS_OS3_FLOATING_BAR, false)
             }
             val strings = root.optJSONObject(KEY_STRINGS)
             if (strings != null) {
