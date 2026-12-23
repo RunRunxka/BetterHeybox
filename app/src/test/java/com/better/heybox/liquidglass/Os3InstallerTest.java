@@ -651,6 +651,10 @@ public class Os3InstallerTest {
         assertFalse(center.isSelected());
         assertFalse(midTab.isSelected());
 
+        // 点击/长按中的 looper.idle 会让窗口按实际屏宽重新布局，隐藏前恢复受控宽度。
+        host.measure(widthSpec, heightSpec);
+        host.layout(0, 0, widthPx, host.getMeasuredHeight());
+        int visibleBarWidth = bar.getWidth();
         HeyboxPrefs.setBoolean(App.KEY_HIDE_ADD, true);
         invokePrivate("applyOs3BarMode",
                 new Class<?>[]{RadioGroup.class, Os3FloatingBar.class}, radio, bar);
@@ -662,6 +666,8 @@ public class Os3InstallerTest {
         host.measure(widthSpec, heightSpec);
         host.layout(0, 0, widthPx, host.getMeasuredHeight());
         assertEquals(hiddenLayout.barWidthPx, bar.getWidth());
+        assertTrue("隐藏发布后胶囊宽度应收回", bar.getWidth() < visibleBarWidth);
+        assertEquals(hiddenLayout.barLeftPx, bar.getLeft());
 
         HeyboxPrefs.setBoolean(App.KEY_HIDE_ADD, false);
         invokePrivate("applyOs3BarMode",
