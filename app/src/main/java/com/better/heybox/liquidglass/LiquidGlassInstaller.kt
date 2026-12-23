@@ -85,12 +85,43 @@ object LiquidGlassInstaller {
                 && GlassProvider.prefersHbmod(context)
     }
 
+    private fun yieldToExternalProvider(activity: Activity): Boolean {
+        val restored = uninstallGlass(activity, allowSnapshotRoot = true)
+        if (!restored) {
+            LiquidGlassLog.log(Log.WARN,
+                "restore own glass failed before yielding to external provider")
+        }
+        WindowImmersiveController.restore(activity)
+        return restored
+    }
+
+    private fun yieldIfExternalProvider(
+        activity: Activity,
+        requestId: Long? = null,
+        previousMain: Activity? = null
+    ): Boolean {
+        if (!prefersExternalLiquidGlass(activity)) {
+            return false
+        }
+        if (yieldToExternalProvider(activity)) {
+            if (requestId != null) {
+                commitMainHandoff(activity, requestId, previousMain)
+            }
+        } else if (requestId != null) {
+            cancelCandidateHandoff(activity, requestId)
+        }
+        return true
+    }
+
     @JvmStatic
     fun applyGlassStyle(activity: Activity) {
         try {
             val main = mainActivity() ?: activity
             GlassConfig.load(main)
-            if (!isGlassEnabled(main) || prefersExternalLiquidGlass(main)) {
+            if (yieldIfExternalProvider(main)) {
+                return
+            }
+            if (!isGlassEnabled(main)) {
                 return
             }
             if (!uninstallGlass(main)) {
@@ -134,6 +165,15 @@ object LiquidGlassInstaller {
     @Volatile
     private var sMainRef: WeakReference<Activity>? = null
 
+    @Volatile
+    private var sCandidateMainRef: WeakReference<Activity>? = null
+
+    @Volatile
+    private var sCandidateRequestId: Long = 0L
+
+    @Volatile
+    private var sRequestSeq: Long = 0L
+
     private fun mainActivity(): Activity? {
         val ref = sMainRef
         val main = ref?.get()
@@ -143,7 +183,7 @@ object LiquidGlassInstaller {
     @JvmStatic
     fun applyGlassEnabled(activity: Activity) {
         try {
-            if (prefersExternalLiquidGlass(activity)) {
+            if (yieldIfExternalProvider(mainActivity() ?: activity)) {
                 return
             }
             val main = mainActivity()
@@ -172,54 +212,182 @@ object LiquidGlassInstaller {
         }
     }
 
+    private fun isForeignGlassRoot(root: ViewGroup): Boolean {
+        return root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) != null
+                && sSnapshot?.root !== root
+    }
+
+    private fun isCrossRootSnapshot(root: ViewGroup): Boolean {
+        val snap = sSnapshot
+        return snap != null && snap.root !== root
+    }
+
+    private fun isTargetBarInRoot(activity: Activity, root: ViewGroup): Boolean {
+        val bar = findViewByName<ViewGroup>(activity, ID_BAR)
+        return bar != null && bar.getParent() === root
+    }
+
+    private fun isGlassCrossRootTarget(activity: Activity, root: ViewGroup): Boolean {
+        if (root !is RelativeLayout) {
+            return false
+        }
+        val bar = findViewByName<ViewGroup>(activity, ID_BAR)
+        return bar != null && bar.getParent() === root
+                && bar.getLayoutParams() is RelativeLayout.LayoutParams
+    }
+
+    private fun isCurrentCandidate(activity: Activity, requestId: Long): Boolean {
+        return sCandidateRequestId == requestId
+                && sCandidateMainRef?.get() === activity
+    }
+
+    private fun cancelCandidateHandoff(activity: Activity, requestId: Long) {
+        if (!isCurrentCandidate(activity, requestId)) {
+            return
+        }
+        sCandidateMainRef = null
+        sCandidateRequestId = 0L
+        if (sMainRef?.get() !== activity) {
+            WindowImmersiveController.restore(activity)
+        }
+    }
+
+    private fun commitMainHandoff(
+        activity: Activity,
+        requestId: Long,
+        previousMain: Activity?
+    ) {
+        if (!isCurrentCandidate(activity, requestId)) {
+            return
+        }
+        sMainRef = WeakReference(activity)
+        sCandidateMainRef = null
+        sCandidateRequestId = 0L
+        releaseUnmanagedPreviousWindow(previousMain, activity)
+    }
+
+    private fun releaseUnmanagedPreviousWindow(previous: Activity?, activity: Activity) {
+        if (previous == null || previous === activity) {
+            return
+        }
+        if (sSnapshot?.activity === previous) {
+            return
+        }
+        val classicOwner = sClassicOwnerRef?.get()
+        if (sClassicImmersive && classicOwner === previous) {
+            return
+        }
+        if (previous.isDestroyed) {
+            WindowImmersiveController.forget(previous)
+        } else {
+            WindowImmersiveController.restore(previous)
+        }
+    }
+
     @JvmStatic
     fun scheduleInstall(activity: Activity) {
-        sMainRef = WeakReference(activity)
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            return
+        }
+        val initialRoot = findViewByName<ViewGroup>(activity, ID_ROOT)
+        if (initialRoot != null && isForeignGlassRoot(initialRoot)) {
+            LiquidGlassLog.log(Log.WARN, "scheduleInstall skipped: foreign glass root")
+            return
+        }
+        val previousMain = sMainRef?.get()
+        val previousCandidate = sCandidateMainRef?.get()
+        if (previousCandidate != null && previousCandidate !== previousMain) {
+            WindowImmersiveController.restore(previousCandidate)
+        }
+        sRequestSeq += 1L
+        val requestId = sRequestSeq
+        sCandidateMainRef = WeakReference(activity)
+        sCandidateRequestId = requestId
         discardDestroyedSnapshot()
-        if (prefersExternalLiquidGlass(activity)) {
+        if (yieldIfExternalProvider(activity, requestId, previousMain)) {
             return
         }
         val decor = activity.getWindow().getDecorView()
         decor.post {
             try {
-                if (sMainRef?.get() !== activity
-                    || activity.isFinishing() || activity.isDestroyed()
-                ) {
+                if (!isCurrentCandidate(activity, requestId)) {
                     return@post
                 }
-                applyImmersive(activity)
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    cancelCandidateHandoff(activity, requestId)
+                    return@post
+                }
+                if (yieldIfExternalProvider(activity, requestId, previousMain)) {
+                    return@post
+                }
                 val root = findViewByName<ViewGroup>(activity, ID_ROOT)
+                if (root != null && isForeignGlassRoot(root)) {
+                    LiquidGlassLog.log(Log.WARN,
+                        "scheduleInstall skipped: foreign glass root")
+                    cancelCandidateHandoff(activity, requestId)
+                    return@post
+                }
                 if (!isGlassEnabled(activity)) {
+                    if (root != null && isCrossRootSnapshot(root)
+                        && !isTargetBarInRoot(activity, root)
+                    ) {
+                        LiquidGlassLog.log(Log.WARN,
+                            "cross-root classic skipped: target bar unavailable for root")
+                        cancelCandidateHandoff(activity, requestId)
+                        return@post
+                    }
                     if (root != null && !prepareGlassRoot(root)) {
                         LiquidGlassLog.log(Log.WARN,
                             "pending glass restore failed, skip classic immersive")
+                        cancelCandidateHandoff(activity, requestId)
                         return@post
                     }
-                    applyClassicImmersive(activity)
+                    applyImmersive(activity)
+                    applyClassicImmersive(activity,
+                        HandoffContext(previousMain, requestId))
                     return@post
                 }
+                applyImmersive(activity)
                 if (root == null) {
                     LiquidGlassLog.log(Log.WARN,
                         "root view " + ID_ROOT + " not found, retry in 200ms")
                     val gen = sSyncGen
                     decor.postDelayed({
-                        if (sMainRef?.get() !== activity) {
+                        if (!isCurrentCandidate(activity, requestId)) {
                             return@postDelayed
                         }
-                        if (!activity.isFinishing() && !activity.isDestroyed()
-                            && gen == sSyncGen && isGlassEnabled(activity)
-                        ) {
+                        if (activity.isFinishing() || activity.isDestroyed()) {
+                            cancelCandidateHandoff(activity, requestId)
+                            return@postDelayed
+                        }
+                        if (yieldIfExternalProvider(activity, requestId, previousMain)) {
+                            return@postDelayed
+                        }
+                        if (gen == sSyncGen && isGlassEnabled(activity)) {
                             val r = findViewByName<ViewGroup>(activity, ID_ROOT)
-                            if (r != null) {
-                                install(activity, r)
+                            if (r != null && !isForeignGlassRoot(r)) {
+                                if (install(activity, r)) {
+                                    commitMainHandoff(activity, requestId, previousMain)
+                                } else {
+                                    cancelCandidateHandoff(activity, requestId)
+                                }
+                            } else {
+                                cancelCandidateHandoff(activity, requestId)
                             }
+                        } else {
+                            cancelCandidateHandoff(activity, requestId)
                         }
                     }, 200L)
                     return@post
                 }
-                install(activity, root)
+                if (install(activity, root)) {
+                    commitMainHandoff(activity, requestId, previousMain)
+                } else {
+                    cancelCandidateHandoff(activity, requestId)
+                }
             } catch (t: Throwable) {
                 LiquidGlassLog.logErr("scheduleInstall failed", t)
+                cancelCandidateHandoff(activity, requestId)
             }
         }
     }
@@ -293,22 +461,37 @@ object LiquidGlassInstaller {
     @Volatile
     private var sSyncGen = 0
 
-    private fun uninstallGlass(activity: Activity): Boolean {
+    private fun uninstallGlass(
+        activity: Activity,
+        allowSnapshotRoot: Boolean = false
+    ): Boolean {
         try {
             discardDestroyedSnapshot()
-            val root = findViewByName<ViewGroup>(activity, ID_ROOT) ?: return true
+            val root = findViewByName<ViewGroup>(activity, ID_ROOT)
             val snap = sSnapshot
-            if (snap != null && snap.root === root) {
+            if (snap != null && (root === snap.root || allowSnapshotRoot)) {
+                if (allowSnapshotRoot && root != null && root !== snap.root
+                    && root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) != null
+                ) {
+                    LiquidGlassLog.log(Log.WARN,
+                        "uninstall glass skipped: snapshot root mismatch")
+                    return false
+                }
                 val pending = snap.restoreFailed
                 if (!restoreOriginalLayout(snap)) {
                     LiquidGlassLog.log(Log.WARN,
                         "uninstall glass incomplete, restore snapshot retained")
                     return false
                 }
-                root.requestLayout()
+                snap.root.requestLayout()
+                restoreClassicImmersiveForUninstall(activity, allowSnapshotRoot)
                 LiquidGlassLog.log(Log.INFO,
                     if (pending) "pending glass restore completed"
                     else "liquid glass uninstalled")
+                return true
+            }
+            if (root == null) {
+                restoreClassicImmersiveForUninstall(activity, allowSnapshotRoot)
                 return true
             }
             if (root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) != null) {
@@ -316,6 +499,7 @@ object LiquidGlassInstaller {
                     "uninstall glass skipped: snapshot root mismatch")
                 return false
             }
+            restoreClassicImmersiveForUninstall(activity, allowSnapshotRoot)
             return true
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("uninstall glass failed", t)
@@ -346,18 +530,45 @@ object LiquidGlassInstaller {
      * 在现有生命周期入口（onCreate/onResume/卸载）进入时确认并清理。
      */
     private fun discardDestroyedSnapshot() {
-        val snap = sSnapshot ?: return
-        if (!snap.activity.isDestroyed) {
-            return
+        val snap = sSnapshot
+        if (snap != null && snap.activity.isDestroyed) {
+            sSyncGen++
+            cancelGlassAnimators()
+            releaseGlassListeners(snap)
+            clearSnapshotGlobalRefs(snap)
+            WindowImmersiveController.forget(snap.activity)
+            InWindowTipWatcher.stop()
+            resetGlassState()
+            sSnapshot = null
+            LiquidGlassLog.log(Log.INFO, "discarded glass snapshot of destroyed activity")
         }
-        sSyncGen++
-        cancelGlassAnimators()
-        releaseGlassListeners(snap)
-        clearSnapshotGlobalRefs(snap)
-        InWindowTipWatcher.stop()
-        resetGlassState()
-        sSnapshot = null
-        LiquidGlassLog.log(Log.INFO, "discarded glass snapshot of destroyed activity")
+        forgetDestroyedReferences()
+    }
+
+    private fun forgetDestroyedReferences() {
+        val main = sMainRef?.get()
+        if (main != null && main.isDestroyed) {
+            WindowImmersiveController.forget(main)
+            if (sMainRef?.get() === main) {
+                sMainRef = null
+            }
+        }
+        val candidate = sCandidateMainRef?.get()
+        if (candidate != null && candidate.isDestroyed) {
+            WindowImmersiveController.forget(candidate)
+            if (sCandidateMainRef?.get() === candidate) {
+                sCandidateMainRef = null
+                sCandidateRequestId = 0L
+            }
+        }
+        val classicOwner = sClassicOwnerRef?.get()
+        if (classicOwner != null && classicOwner.isDestroyed) {
+            WindowImmersiveController.forget(classicOwner)
+            sClassicImmersive = false
+            sClassicBarRef = null
+            sClassicMidRef = null
+            sClassicOwnerRef = null
+        }
     }
 
     /**
@@ -491,6 +702,7 @@ object LiquidGlassInstaller {
             snap.restoreFailed = true
             return false
         }
+        WindowImmersiveController.restore(snap.activity)
         sSnapshot = null
         return true
     }
@@ -572,32 +784,147 @@ object LiquidGlassInstaller {
     private var sClassicBarHeight = -1
     private var sClassicBarPadBottom = -1
     private var sClassicMidMargin = -1
+    private var sClassicBarRef: WeakReference<ViewGroup>? = null
+    private var sClassicMidRef: WeakReference<View>? = null
+    private var sClassicOwnerRef: WeakReference<Activity>? = null
 
     @Volatile
     private var sClassicImmersive = false
 
+    private fun restoreActiveClassicImmersive() {
+        if (!sClassicImmersive) {
+            return
+        }
+        restoreClassicImmersive(sClassicBarRef?.get(), sClassicMidRef?.get())
+    }
+
+    private fun restoreClassicImmersiveForUninstall(
+        activity: Activity,
+        explicitHandoff: Boolean
+    ): Boolean {
+        if (!sClassicImmersive) {
+            return false
+        }
+        val owner = sClassicOwnerRef?.get()
+        val bar = sClassicBarRef?.get()
+        if (!explicitHandoff) {
+            val currentBar = findViewByName<ViewGroup>(activity, ID_BAR)
+            if (owner !== activity || bar == null || currentBar !== bar) {
+                return false
+            }
+            restoreClassicImmersive(bar, sClassicMidRef?.get())
+            return true
+        }
+        restoreClassicImmersive(bar, sClassicMidRef?.get())
+        if (owner != null && !owner.isDestroyed) {
+            WindowImmersiveController.restore(owner)
+        }
+        return true
+    }
+
+    private fun restoreClassicImmersiveForInstall(
+        activity: Activity,
+        bar: ViewGroup,
+        midTab: View?
+    ) {
+        if (!sClassicImmersive || sClassicOwnerRef?.get() !== activity) {
+            return
+        }
+        if (sClassicBarRef?.get() === bar) {
+            restoreClassicImmersive(bar, midTab)
+        } else {
+            restoreActiveClassicImmersive()
+        }
+    }
+
+    private class HandoffContext(val previous: Activity?, val requestId: Long)
+
     private fun applyClassicImmersive(activity: Activity) {
+        applyClassicImmersive(activity, null)
+    }
+
+    private fun applyClassicImmersive(activity: Activity, handoff: HandoffContext?) {
         try {
+            if (yieldIfExternalProvider(activity, handoff?.requestId, handoff?.previous)) {
+                return
+            }
             val root = findViewByName<ViewGroup>(activity, ID_ROOT)
             val bar = findViewByName<ViewGroup>(activity, ID_BAR)
-            if (root == null || bar == null) {
+            if (root == null || bar == null || bar.getParent() !== root) {
                 activity.getWindow().getDecorView().postDelayed({
-                    if (!activity.isFinishing() && !activity.isDestroyed()
-                        && sHostRef == null
-                    ) {
+                    if (handoff != null) {
+                        if (!isCurrentCandidate(activity, handoff.requestId)) {
+                            return@postDelayed
+                        }
+                    } else if (sMainRef?.get() !== activity) {
+                        return@postDelayed
+                    }
+                    if (activity.isFinishing() || activity.isDestroyed()) {
+                        if (handoff != null) {
+                            cancelCandidateHandoff(activity, handoff.requestId)
+                        }
+                        return@postDelayed
+                    }
+                    if (yieldIfExternalProvider(activity, handoff?.requestId,
+                            handoff?.previous)) {
+                        return@postDelayed
+                    }
+                    if (handoff != null) {
+                        val r = findViewByName<ViewGroup>(activity, ID_ROOT)
+                        val b = findViewByName<ViewGroup>(activity, ID_BAR)
+                        if (r == null || b == null || b.getParent() !== r
+                            || isForeignGlassRoot(r)
+                        ) {
+                            if (r != null && isForeignGlassRoot(r)) {
+                                LiquidGlassLog.log(Log.WARN,
+                                    "classic retry skipped: foreign glass root")
+                            }
+                            cancelCandidateHandoff(activity, handoff.requestId)
+                            return@postDelayed
+                        }
+                        applyClassicImmersive(activity, handoff)
+                    } else if (sHostRef == null) {
                         applyClassicImmersive(activity)
                     }
                 }, 200L)
                 return
             }
+            if (handoff != null && isForeignGlassRoot(root)) {
+                LiquidGlassLog.log(Log.WARN,
+                    "classic handoff skipped: foreign glass root")
+                cancelCandidateHandoff(activity, handoff.requestId)
+                return
+            }
             val midTab = findViewByName<View>(activity, ID_MID_TAB)
+            if (handoff != null && !prepareGlassRoot(root)) {
+                LiquidGlassLog.log(Log.WARN,
+                    "pending glass restore failed, skip classic handoff")
+                cancelCandidateHandoff(activity, handoff.requestId)
+                return
+            }
+            val currentOwner = sClassicOwnerRef?.get()
+            if (sClassicImmersive && currentOwner !== activity) {
+                restoreActiveClassicImmersive()
+                if (currentOwner != null && !currentOwner.isDestroyed) {
+                    WindowImmersiveController.restore(currentOwner)
+                }
+            }
+            if (sClassicImmersive && sClassicBarRef?.get() !== bar) {
+                restoreActiveClassicImmersive()
+            }
             if (!GlassConfig.immersiveGestureNavigation) {
                 restoreClassicImmersive(bar, midTab)
+                if (handoff != null) {
+                    commitMainHandoff(activity, handoff.requestId, handoff.previous)
+                }
                 return
             }
             val navPad = computeClassicNavPad(root)
             if (navPad <= 0) {
                 restoreClassicImmersive(bar, midTab)
+                if (handoff != null) {
+                    commitMainHandoff(activity, handoff.requestId, handoff.previous)
+                }
                 return
             }
             if (!sClassicImmersive) {
@@ -609,6 +936,9 @@ object LiquidGlassInstaller {
                         sClassicMidMargin = mlp0.bottomMargin
                     }
                 }
+                sClassicBarRef = WeakReference(bar)
+                sClassicMidRef = WeakReference<View>(midTab)
+                sClassicOwnerRef = WeakReference(activity)
                 sClassicImmersive = true
             }
             val lp = bar.getLayoutParams()
@@ -626,6 +956,9 @@ object LiquidGlassInstaller {
                 }
             }
             bar.requestLayout()
+            if (handoff != null) {
+                commitMainHandoff(activity, handoff.requestId, handoff.previous)
+            }
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("classic immersive failed", t)
         }
@@ -655,6 +988,9 @@ object LiquidGlassInstaller {
             LiquidGlassLog.logErr("restore classic immersive failed", t)
         }
         sClassicImmersive = false
+        sClassicBarRef = null
+        sClassicMidRef = null
+        sClassicOwnerRef = null
     }
 
     private fun computeClassicNavPad(root: ViewGroup): Int {
@@ -678,14 +1014,19 @@ object LiquidGlassInstaller {
         }
     }
 
-    private fun install(activity: Activity, root: ViewGroup) {
+    private fun install(activity: Activity, root: ViewGroup): Boolean {
+        if (isCrossRootSnapshot(root) && !isGlassCrossRootTarget(activity, root)) {
+            LiquidGlassLog.log(Log.WARN,
+                "cross-root install skipped: target bar/layout unavailable for root")
+            return false
+        }
         if (!prepareGlassRoot(root)) {
             LiquidGlassLog.log(Log.WARN,
                 "pending glass restore failed, skip install")
-            return
+            return false
         }
         if (root.findViewWithTag<View>(LiquidGlassHostLayout.GLASS_TAG) != null) {
-            return
+            return true
         }
         val gen = sSyncGen
         val bar = findViewByName<ViewGroup>(activity, ID_BAR)
@@ -694,14 +1035,14 @@ object LiquidGlassInstaller {
                 "nav bar " + ID_BAR + " not found (bar=" + (bar != null) +
                         ", parentMatch=" +
                         (bar != null && bar.getParent() === root) + ")")
-            return
+            return false
         }
         val rawTips = findViewByName<ViewGroup>(activity, ID_TIPS)
         val rawMidTab = findViewByName<View>(activity, ID_MID_TAB)
         val content = findViewByName<ViewGroup>(activity, ID_CONTENT)
         val videoFull = findViewByName<View>(activity, ID_VIDEO_FULL)
 
-        restoreClassicImmersive(bar, rawMidTab)
+        restoreClassicImmersiveForInstall(activity, bar, rawMidTab)
 
         // 只接管直接位于根布局下的控件；嵌套在其它容器中的控件保持原位不动。
         val tips = if (rawTips != null && rawTips.getParent() === root) rawTips else null
@@ -836,7 +1177,7 @@ object LiquidGlassInstaller {
                 LiquidGlassLog.log(Log.WARN,
                     "glass renderer failed, restoring original bar layout")
                 restoreOriginalLayout(snap)
-                return
+                return false
             }
 
             if (contentSnap != null && contentSnap.view.getParent() === root) {
@@ -863,7 +1204,10 @@ object LiquidGlassInstaller {
                         attached = true
                         root.getViewTreeObserver()
                             .removeOnGlobalLayoutListener(this)
-                        if (gen != sSyncGen || sHostRef !== host) {
+                        if (gen != sSyncGen || sHostRef !== host
+                            || sMainRef?.get() !== activity
+                            || activity.isFinishing() || activity.isDestroyed()
+                        ) {
                             return
                         }
                         try {
@@ -889,12 +1233,14 @@ object LiquidGlassInstaller {
                         }
                     }
                 })
+            return true
         } catch (t: Throwable) {
             LiquidGlassLog.logErr("install glass failed, restoring original bar layout", t)
             if (!restoreOriginalLayout(snap)) {
                 LiquidGlassLog.log(Log.WARN,
                     "install rollback incomplete, restore snapshot retained")
             }
+            return false
         }
     }
 

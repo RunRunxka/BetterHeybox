@@ -1678,11 +1678,7 @@ class SettingsEntryHook(private val module: MainModule) {
             module.logd(Log.WARN, MainModule.TAG, "保存液态玻璃实现选择失败: " + t)
             return
         }
-        if (GlassProvider.PROVIDER_HBMOD != value ||
-            LiquidGlassInstaller.isMiuixEnabled(activity)
-        ) {
-            LiquidGlassInstaller.applyGlassStyle(activity)
-        }
+        LiquidGlassInstaller.applyGlassStyle(activity)
         try {
             val panelRef = mSettingsPanel
             val panel = panelRef?.get()

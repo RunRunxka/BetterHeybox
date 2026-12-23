@@ -17,11 +17,13 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Build
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
+import com.better.heybox.liquidglass.os3.Os3FloatingBar
 
 internal class LiquidGlassHostLayout(
     context: Context,
@@ -48,6 +50,7 @@ internal class LiquidGlassHostLayout(
     private val mUseAgsl: Boolean = Build.VERSION.SDK_INT >= 33
 
     private var mExternalRenderer: Boolean = false
+    private var mOs3MultiTouchBlocked: Boolean = false
 
     private val mBackdropPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val mTintPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -87,6 +90,39 @@ internal class LiquidGlassHostLayout(
 
     fun setExternalRendererActive(active: Boolean) {
         mExternalRenderer = active
+    }
+
+    private fun hasOs3FloatingBar(): Boolean {
+        for (i in 0 until childCount) {
+            if (getChildAt(i) is Os3FloatingBar) {
+                return true
+            }
+        }
+        return false
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            mOs3MultiTouchBlocked = false
+        }
+        if (ev.pointerCount > 1 && hasOs3FloatingBar()) {
+            // OS3 发布键与标签分属兄弟视图，多指时由宿主统一取消，避免拆分事件误发布或误切页。
+            mOs3MultiTouchBlocked = true
+            return true
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (mOs3MultiTouchBlocked) {
+            if (event.actionMasked == MotionEvent.ACTION_UP
+                || event.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                mOs3MultiTouchBlocked = false
+            }
+            return true
+        }
+        return super.onTouchEvent(event)
     }
 
     private fun isSystemNight(context: Context): Boolean {
@@ -166,6 +202,7 @@ internal class LiquidGlassHostLayout(
     }
 
     override fun onDetachedFromWindow() {
+        mOs3MultiTouchBlocked = false
         detach()
         super.onDetachedFromWindow()
     }

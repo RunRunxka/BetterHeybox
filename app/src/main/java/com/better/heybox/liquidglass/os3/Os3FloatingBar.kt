@@ -240,21 +240,8 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
 
     private fun createTab(index: Int, item: TabItem): TabHolder {
         val column = object : LinearLayout(context) {
-            override fun performLongClick(): Boolean {
-                val handled = super.performLongClick()
-                if (handled) {
-                    onLongClickConsumed(this)
-                }
-                return handled
-            }
-
-            override fun performLongClick(x: Float, y: Float): Boolean {
-                val handled = super.performLongClick(x, y)
-                if (handled) {
-                    onLongClickConsumed(this)
-                }
-                return handled
-            }
+            override fun performLongClick(): Boolean =
+                finishTabLongClick(this, super.performLongClick())
         }
         column.orientation = LinearLayout.VERTICAL
         column.gravity = Gravity.CENTER
@@ -307,6 +294,13 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         if (mInteractionState != InteractionState.IDLE) {
             abortGestureAndSettle()
         }
+    }
+
+    private fun finishTabLongClick(view: View, handled: Boolean): Boolean {
+        if (handled) {
+            onLongClickConsumed(view)
+        }
+        return handled
     }
 
     private fun applyTabColors() {
@@ -477,10 +471,11 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
                         return true
                     }
                     val x = event.getX(event.findPointerIndex(mActivePointerId))
+                    val y = event.getY(event.findPointerIndex(mActivePointerId))
                     mVelocityTracker?.addMovement(event)
                     mVelocityTracker?.computeCurrentVelocity(1000)
                     val velocityX = mVelocityTracker?.xVelocity ?: 0f
-                    finishDrag(x, velocityX)
+                    finishDrag(x, y, velocityX)
                 } else if (mInteractionState != InteractionState.IDLE) {
                     resetGestureTracking()
                     settleIndicatorToSelected()
@@ -571,15 +566,31 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         }
     }
 
-    private fun finishDrag(x: Float, velocityX: Float) {
+    private fun releaseTabIndexAt(x: Float, y: Float): Int {
+        if (x < 0f || x >= width || y < 0f || y >= height) {
+            return -1
+        }
+        if (y < paddingTop || y >= height - paddingBottom) {
+            return -1
+        }
+        if (isInCenterGap(x)) {
+            return -1
+        }
+        val slots = mSlots ?: slotsFor(width).also { mSlots = it }
+        for (i in slots.tabBounds.indices) {
+            val bounds = slots.tabBounds[i]
+            if (x >= bounds[0] && x < bounds[1]) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun finishDrag(x: Float, y: Float, velocityX: Float) {
         resetGestureTracking()
         mDragStretch = (velocityX / STRETCH_VELOCITY_PX_PER_SECOND)
             .coerceIn(-MAX_DRAG_STRETCH, MAX_DRAG_STRETCH)
-        if (isInCenterGap(x)) {
-            animateIndicatorTo(mSelected)
-            return
-        }
-        val target = nearestTabIndex(x)
+        val target = releaseTabIndexAt(x, y)
         if (target < 0 || target == mSelected) {
             animateIndicatorTo(mSelected)
             return
@@ -587,22 +598,6 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         onTabSelectedListener?.onTabSelected(target)
         // 宿主接受时 select() 已开始动画；拒绝、搜索或没有监听时从预览位置回弹。
         animateIndicatorTo(mSelected)
-    }
-
-    private fun nearestTabIndex(x: Float): Int {
-        val slots = mSlots ?: slotsFor(width).also { mSlots = it }
-        var bestIndex = -1
-        var bestDistance = Float.MAX_VALUE
-        for (i in slots.tabBounds.indices) {
-            val bounds = slots.tabBounds[i]
-            val center = (bounds[0] + bounds[1]) / 2f
-            val distance = abs(center - x)
-            if (distance < bestDistance) {
-                bestDistance = distance
-                bestIndex = i
-            }
-        }
-        return bestIndex
     }
 
     private fun orderedTabIndices(slots: Os3FloatingMetrics.Slots): IntArray {
@@ -723,22 +718,31 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         animator.interpolator = CriticallyDampedInterpolator()
         animator.addUpdateListener { valueAnimator ->
             val fraction = valueAnimator.animatedValue as Float
-            mDragStretch = startStretch * (1f - fraction)
-            setIndicatorRect(
+            val stretch = startStretch * (1f - fraction)
+            val stretchChanged = mDragStretch != stretch
+            mDragStretch = stretch
+            val rectChanged = setIndicatorRect(
                 start.left + (targetLeft - start.left) * fraction,
                 start.top + (targetTop - start.top) * fraction,
                 start.right + (targetRight - start.right) * fraction,
                 start.bottom + (targetBottom - start.bottom) * fraction
             )
+            if (stretchChanged && !rectChanged) {
+                invalidate()
+            }
         }
         animator.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: android.animation.Animator) {
                 if (generation == mAnimationGeneration) {
-                    mIndicatorRect.set(targetLeft, targetTop, targetRight, targetBottom)
+                    val stretchChanged = mDragStretch != 0f
                     mDragStretch = 0f
+                    val rectChanged = setIndicatorRect(
+                        targetLeft, targetTop, targetRight, targetBottom)
                     mIndicatorAnimator = null
                     mAnimationTargetIndex = -1
-                    invalidate()
+                    if (stretchChanged && !rectChanged) {
+                        invalidate()
+                    }
                 }
             }
         })

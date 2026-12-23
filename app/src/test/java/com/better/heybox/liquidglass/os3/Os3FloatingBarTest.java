@@ -4,8 +4,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Application;
 import android.content.res.Configuration;
@@ -123,6 +125,162 @@ public class Os3FloatingBarTest {
 
         assertEquals(1, bar.getSelectedIndex());
         assertSettledAtTab(bar, 1);
+        detach(activity);
+    }
+
+    @Test
+    public void selectionAnimationQuarterFrameKeepsInstanceAndSettlesAfterTap() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 2, false);
+        RectF start = indicatorRect(bar);
+        View target = bar.tabViewAt(1);
+        bar.setSelectedIndex(1);
+        Object running = animator(bar);
+        assertNotNull(running);
+        assertTrue(running instanceof ValueAnimator);
+        ValueAnimator animation = (ValueAnimator) running;
+        animation.setCurrentFraction(0.25f);
+        float fraction = ((Float) animation.getAnimatedValue()).floatValue();
+        assertTrue(fraction > 0f && fraction < 1f);
+        RectF mid = indicatorRect(bar);
+        float expectedLeft = start.left + (target.getLeft() - start.left) * fraction;
+        float expectedRight = start.right + (target.getRight() - start.right) * fraction;
+        assertEquals(expectedLeft, mid.left, 0.75f);
+        assertEquals(expectedRight, mid.right, 0.75f);
+        assertTrue(mid.left > start.left && mid.left < target.getLeft());
+        assertSame(animation, animator(bar));
+
+        float x = centerX(target);
+        float y = target.getTop() + target.getHeight() / 2f;
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x, y);
+        assertSame("DOWN 应保留原动画实例", animation, animator(bar));
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_UP, x, y);
+        assertSame("UP 应保留原动画实例", animation, animator(bar));
+        idleFor(400);
+        assertEquals(1, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 1);
+        detach(activity);
+    }
+
+    @Test
+    public void dragUpForwardsOnceAndCancelForwardsNothing() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger last = new AtomicInteger(-1);
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            last.set(index);
+            bar.setSelectedIndex(index);
+        });
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        View tab3 = bar.tabViewAt(3);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, centerX(tab2), y);
+        idleFor(400);
+        assertEquals("正常 UP 只转发一次", 1, calls.get());
+        assertEquals(2, last.get());
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab2), y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab3), y);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_CANCEL, centerX(tab3), y);
+        idleFor(400);
+        assertEquals("CANCEL 不应转发", 1, calls.get());
+        assertEquals(2, last.get());
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+        detach(activity);
+    }
+
+    @Test
+    public void dragReleaseOutsideBarOrOnPlusCancelsWithoutForwarding() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, true);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP,
+                centerX(tab2), bar.getHeight() + 20f);
+        idleFor(400);
+        assertEquals("纵向离开底栏应取消", 0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, -10f, y);
+        idleFor(400);
+        assertEquals("横向离开底栏应取消", 0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+
+        float gapX = bar.getWidth() / 2f;
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, gapX, y);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, gapX, y);
+        idleFor(400);
+        assertEquals("落在发布中槽应取消", 0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+        detach(activity);
+    }
+
+    @Test
+    public void bothLongClickEntriesConsumeOnceAndIgnoreFollowingDrag() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        AtomicInteger longClicks = new AtomicInteger();
+        tab1.setOnLongClickListener(v -> {
+            longClicks.incrementAndGet();
+            return true;
+        });
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        float x = centerX(tab1);
+        for (boolean withCoords : new boolean[]{false, true}) {
+            longClicks.set(0);
+            long now = SystemClock.uptimeMillis();
+            dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x, y);
+            int generationBefore = ((Integer) barField("mAnimationGeneration").get(bar))
+                    .intValue();
+            boolean handled = withCoords
+                    ? tab1.performLongClick(x, y) : tab1.performLongClick();
+            int generationAfter = ((Integer) barField("mAnimationGeneration").get(bar))
+                    .intValue();
+            assertTrue(handled);
+            assertEquals("长按只消费一次", 1, longClicks.get());
+            assertEquals("长按只收尾一次", generationBefore + 1, generationAfter);
+            dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+            dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, centerX(tab2), y);
+            idleFor(400);
+            assertEquals(0, calls.get());
+            assertEquals(0, bar.getSelectedIndex());
+            assertSettledAtTab(bar, 0);
+        }
         detach(activity);
     }
 

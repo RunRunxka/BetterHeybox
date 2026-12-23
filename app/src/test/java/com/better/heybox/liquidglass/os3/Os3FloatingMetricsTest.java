@@ -94,13 +94,25 @@ public class Os3FloatingMetricsTest {
         Os3FloatingMetrics.Layout layout =
                 Os3FloatingMetrics.computeLayout(360, 4, true, 1f);
 
-        assertEquals(360, layout.barWidthPx);
-        assertEquals(0, layout.barLeftPx);
-        assertEquals(141f / 2f, layout.leftTabWidthPx, 0.001f);
-        assertEquals(141f / 2f, layout.rightTabWidthPx, 0.001f);
-        assertEquals(70, layout.plusWidthPx);
-        assertEquals(layout.barWidthPx / 2,
+        assertEquals(336, layout.barWidthPx);
+        assertEquals(12, layout.barLeftPx);
+        assertEquals(65.5f, layout.leftTabWidthPx, 0.001f);
+        assertEquals(65.5f, layout.rightTabWidthPx, 0.001f);
+        assertEquals(66, layout.plusWidthPx);
+        assertEquals(layout.barLeftPx + layout.barWidthPx / 2,
                 layout.plusLeftPx + layout.plusWidthPx / 2);
+        assertEquals(12, layout.barLeftPx);
+        assertEquals(360, layout.barLeftPx + layout.barWidthPx + 12);
+
+        Os3FloatingMetrics.Layout narrow =
+                Os3FloatingMetrics.computeLayout(320, 4, true, 1f);
+        assertEquals(296, narrow.barWidthPx);
+        assertEquals(12, narrow.barLeftPx);
+        assertEquals(57.5f, narrow.leftTabWidthPx, 0.001f);
+        assertEquals(57.5f, narrow.rightTabWidthPx, 0.001f);
+        assertEquals(58, narrow.plusWidthPx);
+        assertEquals(narrow.barLeftPx + narrow.barWidthPx / 2,
+                narrow.plusLeftPx + narrow.plusWidthPx / 2);
 
         Os3FloatingMetrics.Layout hidden =
                 Os3FloatingMetrics.computeLayout(360, 4, false, 1f);
@@ -108,6 +120,31 @@ public class Os3FloatingMetricsTest {
         assertEquals(24, hidden.barLeftPx);
         assertEquals(76f, hidden.leftTabWidthPx, 0.001f);
         assertEquals(76f, hidden.rightTabWidthPx, 0.001f);
+
+        Os3FloatingMetrics.Layout narrowHidden =
+                Os3FloatingMetrics.computeLayout(320, 4, false, 1f);
+        assertEquals(296, narrowHidden.barWidthPx);
+        assertEquals(12, narrowHidden.barLeftPx);
+        assertEquals(72f, narrowHidden.leftTabWidthPx, 0.001f);
+        assertEquals(72f, narrowHidden.rightTabWidthPx, 0.001f);
+        assertFalse(narrowHidden.plusVisible);
+    }
+
+    @Test
+    public void layout_sideMarginRoundsUpForFractionalDensity() {
+        float[] densities = {2.1f, 2.6f, 2.75f, 3.5f};
+        for (float density : densities) {
+            int available = Math.round(320f * density);
+            Os3FloatingMetrics.Layout layout =
+                    Os3FloatingMetrics.computeLayout(available, 4, true, density);
+            int side = (int) Math.ceil(Os3FloatingMetrics.SIDE_MARGIN_DP * density);
+            assertEquals("density=" + density, side, layout.barLeftPx);
+            assertEquals("density=" + density, available - side,
+                    layout.barLeftPx + layout.barWidthPx);
+            assertTrue(layout.plusVisible);
+            assertEquals(layout.barLeftPx + layout.barWidthPx / 2,
+                    layout.plusLeftPx + layout.plusWidthPx / 2);
+        }
     }
 
     @Test
@@ -124,8 +161,9 @@ public class Os3FloatingMetricsTest {
     @Test
     public void layout_searchItemAtFirstMiddleLastKeepsCenterSlotCentered() {
         int[] realCounts = {2, 4, 6};
-        int[] availableWidths = {1000, 360};
+        int[] availableWidths = {1000, 360, 320};
         boolean[] rtlModes = {false, true};
+        int sideMargin = (int) Math.ceil(Os3FloatingMetrics.SIDE_MARGIN_DP);
         for (int realCount : realCounts) {
             int total = realCount + 1;
             int[] searchPositions = {0, total / 2, total - 1};
@@ -136,8 +174,12 @@ public class Os3FloatingMetricsTest {
                                 Os3FloatingMetrics.computeLayout(
                                         available, total, true, 1f, rtl);
                         int expectedDesired = (total + 1) * 76 + 8;
-                        assertEquals(Math.min(available, expectedDesired),
+                        assertEquals(Math.min(expectedDesired,
+                                        available - sideMargin * 2),
                                 layout.barWidthPx);
+                        assertTrue(layout.barLeftPx >= sideMargin);
+                        assertTrue(layout.barLeftPx + layout.barWidthPx
+                                <= available - sideMargin);
                         assertTrue(layout.plusVisible);
                         assertEquals(layout.barLeftPx * 2 + layout.barWidthPx,
                                 layout.plusLeftPx * 2 + layout.plusWidthPx);

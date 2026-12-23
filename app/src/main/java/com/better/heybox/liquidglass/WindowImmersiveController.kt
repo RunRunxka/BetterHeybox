@@ -2,11 +2,9 @@ package com.better.heybox.liquidglass
 
 import android.app.Activity
 import android.graphics.Color
-import android.graphics.Insets
 import android.os.Build
 import android.view.View
 import android.view.Window
-import android.view.WindowInsets
 import android.view.WindowManager
 import java.util.Collections
 import java.util.WeakHashMap
@@ -43,7 +41,6 @@ internal object WindowImmersiveController {
                 return
             }
             val existing = STATES[activity]
-            val fresh = existing == null
             val state = existing ?: State(window).also { STATES[activity] = it }
             val decor = window.getDecorView()
             decor.setSystemUiVisibility(
@@ -51,13 +48,6 @@ internal object WindowImmersiveController {
                         View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                         View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
             )
-            val content = decor.findViewById<View>(android.R.id.content)
-            if (content != null) {
-                content.setOnApplyWindowInsetsListener(DROP_NAV_INSET)
-                if (fresh) {
-                    content.requestApplyInsets()
-                }
-            }
             clearDrawerStatusBarScrim(decor)
             window.setNavigationBarColor(Color.TRANSPARENT)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -78,16 +68,24 @@ internal object WindowImmersiveController {
         }
     }
 
+    @JvmStatic
+    fun restore(activity: Activity) {
+        val window = activity.getWindow() ?: return
+        ACTIVITIES.remove(activity)
+        restore(activity, window)
+    }
+
+    @JvmStatic
+    fun forget(activity: Activity) {
+        ACTIVITIES.remove(activity)
+        STATES.remove(activity)
+    }
+
     private fun restore(activity: Activity, window: Window) {
         val state = STATES.remove(activity) ?: return
         try {
             val decor = window.getDecorView()
             decor.setSystemUiVisibility(state.systemUiVisibility)
-            val content = decor.findViewById<View>(android.R.id.content)
-            if (content != null) {
-                content.setOnApplyWindowInsetsListener(null)
-                content.requestApplyInsets()
-            }
             if (state.drawsSystemBarBackgrounds) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             } else {
@@ -130,35 +128,6 @@ internal object WindowImmersiveController {
             m.invoke(drawer, Color.TRANSPARENT)
         } catch (ignored: Throwable) {
         }
-    }
-
-    private val DROP_NAV_INSET = View.OnApplyWindowInsetsListener { v, insets ->
-        v.onApplyWindowInsets(withoutNavInset(insets))
-    }
-
-    private fun withoutNavInset(insets: WindowInsets): WindowInsets {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                return withoutNavInsetApi30(insets)
-            }
-            return insets.replaceSystemWindowInsets(
-                insets.getSystemWindowInsetLeft(),
-                insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(), 0
-            )
-        } catch (t: Throwable) {
-            return insets
-        }
-    }
-
-    private fun withoutNavInsetApi30(insets: WindowInsets): WindowInsets {
-        val nav = insets.getInsets(WindowInsets.Type.navigationBars())
-        return WindowInsets.Builder(insets)
-            .setInsets(
-                WindowInsets.Type.navigationBars(),
-                Insets.of(nav.left, nav.top, nav.right, 0)
-            )
-            .build()
     }
 
     private class State(window: Window) {

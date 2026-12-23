@@ -27,6 +27,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -674,6 +675,146 @@ public class Os3InstallerTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void os3HostSplitMultiPointerBlocksPublishAndTabSwitch() throws Exception {
+        Activity activity = newActivity();
+        RadioGroup radio = new RadioGroup(activity);
+        int[] ids = {ID_FIRST, ID_SECOND, 0x1003, 0x1004};
+        AtomicInteger tabClicks = new AtomicInteger();
+        for (int i = 0; i < ids.length; i++) {
+            RadioButton button = new RadioButton(activity);
+            button.setId(ids[i]);
+            button.setText("标签" + i);
+            button.setOnClickListener(v -> tabClicks.incrementAndGet());
+            radio.addView(button);
+        }
+        radio.check(ID_FIRST);
+
+        float density = activity.getResources().getDisplayMetrics().density;
+        int midSize = Math.round(48f * density);
+        View midTab = new FixedSizeView(activity, midSize, midSize);
+        AtomicInteger publishClicks = new AtomicInteger();
+        AtomicInteger publishLongClicks = new AtomicInteger();
+        midTab.setOnClickListener(v -> publishClicks.incrementAndGet());
+        midTab.setOnLongClickListener(v -> {
+            publishLongClicks.incrementAndGet();
+            return true;
+        });
+        FrameLayout sampleRoot = new FrameLayout(activity);
+        Os3FloatingBar bar = new Os3FloatingBar(activity);
+        LiquidGlassHostLayout host = new LiquidGlassHostLayout(activity, sampleRoot, bar);
+        host.setExternalRendererActive(true);
+        FrameLayout tips = new FrameLayout(activity);
+        host.addView(bar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        host.addView(tips, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        host.addView(midTab, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        useOs3Mode();
+        setInstallerField("sRadioBarRef", new WeakReference<>(radio));
+        setInstallerField("sHostRef", host);
+        setInstallerField("sTabBarRef", new WeakReference<>(bar));
+        setInstallerField("sCenterRefStatic", null);
+        setInstallerField("sMidTabRef", new WeakReference<View>(null));
+        setInstallerField("sBuildSig", "");
+        setInstallerField("sSearchTabIndex", -1);
+        setInstallerField("sLastTabs", -1);
+        setInstallerField("sStableTabs", -1);
+        setInstallerField("sDensity", density);
+        setInstallerField("sPlusHidden", false);
+        ((List<?>) getInstallerField("sVisibleButtons")).clear();
+        ((List<?>) getInstallerField("sAppliedOrder")).clear();
+
+        invokePrivate("mountCenterButton",
+                new Class<?>[]{Activity.class, ViewGroup.class, View.class, ViewGroup.class},
+                activity, host, midTab, tips);
+        assertTrue((Boolean) invokePrivate("rebuildTabBar",
+                new Class<?>[]{View.class}, bar));
+        bar.setOnTabSelectedListener(index -> invokePrivate("handleTabSelected",
+                new Class<?>[]{View.class, int.class}, bar, index));
+        invokePrivate("setupTabSelectionSync",
+                new Class<?>[]{RadioGroup.class, View.class}, radio, bar);
+        View center = (View) getInstallerField("sCenterRefStatic");
+        assertNotNull(center);
+        activity.setContentView(host);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        int widthPx = Math.round(800f * density);
+        int heightSpec = View.MeasureSpec.makeMeasureSpec(
+                Math.round(300f * density), View.MeasureSpec.AT_MOST);
+        host.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                heightSpec);
+        host.layout(0, 0, widthPx, host.getMeasuredHeight());
+        invokePrivate("layoutOs3Bar",
+                new Class<?>[]{ViewGroup.class, Os3FloatingBar.class, View.class},
+                host, bar, center);
+        host.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                heightSpec);
+        host.layout(0, 0, widthPx, host.getMeasuredHeight());
+
+        float barY = bar.getTop() + bar.getHeight() / 2f;
+        float tab1X = bar.getLeft() + bar.tabViewAt(1).getLeft()
+                + bar.tabViewAt(1).getWidth() / 2f;
+        float tab2X = bar.getLeft() + bar.tabViewAt(2).getLeft()
+                + bar.tabViewAt(2).getWidth() / 2f;
+        float plusX = center.getLeft() + center.getWidth() / 2f;
+        float plusY = center.getTop() + center.getHeight() / 2f;
+        int checkedBefore = radio.getCheckedRadioButtonId();
+        int selectedBefore = bar.getSelectedIndex();
+
+        long downTime = SystemClock.uptimeMillis();
+        dispatchMotion(host, downTime, downTime, MotionEvent.ACTION_DOWN, tab1X, barY);
+        dispatchMotion(host, downTime, downTime + 16L, MotionEvent.ACTION_MOVE, tab2X, barY);
+        dispatchPointers(host, downTime, downTime + 32L,
+                MotionEvent.ACTION_POINTER_DOWN
+                        | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                new int[]{0, 1}, new float[]{tab2X, plusX}, new float[]{barY, plusY});
+        dispatchPointers(host, downTime, downTime + 48L,
+                MotionEvent.ACTION_POINTER_UP
+                        | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                new int[]{0, 1}, new float[]{tab2X, plusX}, new float[]{barY, plusY});
+        dispatchMotion(host, downTime, downTime + 64L, MotionEvent.ACTION_UP, tab2X, barY);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+
+        assertEquals("首指拖栏时第二指点＋不得误发布", 0, publishClicks.get());
+        assertEquals(0, publishLongClicks.get());
+        assertEquals("多指不得误切页", checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+        assertEquals(0, tabClicks.get());
+
+        downTime = SystemClock.uptimeMillis();
+        dispatchMotion(host, downTime, downTime, MotionEvent.ACTION_DOWN, plusX, plusY);
+        dispatchPointers(host, downTime, downTime + 16L,
+                MotionEvent.ACTION_POINTER_DOWN
+                        | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                new int[]{0, 1}, new float[]{plusX, tab1X}, new float[]{plusY, barY});
+        dispatchPointers(host, downTime, downTime + 32L, MotionEvent.ACTION_MOVE,
+                new int[]{0, 1}, new float[]{plusX, tab2X}, new float[]{plusY, barY});
+        dispatchPointers(host, downTime, downTime + 48L,
+                MotionEvent.ACTION_POINTER_UP
+                        | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                new int[]{0, 1}, new float[]{plusX, tab2X}, new float[]{plusY, barY});
+        dispatchMotion(host, downTime, downTime + 64L, MotionEvent.ACTION_UP, plusX, plusY);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+
+        assertEquals("首指按＋时第二指拖栏不得误发布", 0, publishClicks.get());
+        assertEquals(0, publishLongClicks.get());
+        assertEquals("首指按＋时第二指拖栏不得误切页",
+                checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+        assertEquals(0, tabClicks.get());
+
+        dispatchTap(host, plusX, plusY);
+        assertEquals(1, publishClicks.get());
+        dispatchLongPress(host, plusX, plusY);
+        assertEquals(1, publishLongClicks.get());
+        assertEquals(1, publishClicks.get());
+        assertEquals(checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void os3DragAcrossPlusDefersSelectionAndPlusReleaseCancels() throws Exception {
         Activity activity = newActivity();
         RadioGroup radio = new RadioGroup(activity);
@@ -1085,6 +1226,143 @@ public class Os3InstallerTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    public void os3CapsuleReservesSideMarginsOnNarrowWidths() throws Exception {
+        Activity activity = newActivity();
+        ApplicationInfo appInfo = activity.getApplicationInfo();
+        int originalFlags = appInfo.flags;
+        ApplicationInfo appInfoApp = RuntimeEnvironment.getApplication().getApplicationInfo();
+        int originalAppFlags = appInfoApp.flags;
+        try {
+            appInfo.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+            appInfoApp.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+            RadioGroup radio = new RadioGroup(activity);
+            int[] ids = {ID_FIRST, ID_SECOND, 0x1003, 0x1004};
+            for (int i = 0; i < ids.length; i++) {
+                RadioButton button = new RadioButton(activity);
+                button.setId(ids[i]);
+                button.setText("标签" + i);
+                radio.addView(button);
+            }
+            radio.check(ID_FIRST);
+
+            FrameLayout host = new FrameLayout(activity);
+            Os3FloatingBar bar = new Os3FloatingBar(activity);
+            FrameLayout center = new FrameLayout(activity);
+            center.setClickable(true);
+            host.addView(bar, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            host.addView(center, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            activity.setContentView(host);
+            useOs3Mode();
+            HeyboxPrefs.setBoolean(App.KEY_GLASS_SEARCH_IN_BAR, true);
+            HeyboxPrefs.setString(App.KEY_GLASS_TAB_ORDER,
+                    ID_SECOND + ",-1," + ID_FIRST + "," + ids[2] + "," + ids[3]);
+            setInstallerField("sRadioBarRef", new WeakReference<>(radio));
+            setInstallerField("sHostRef", host);
+            setInstallerField("sTabBarRef", new WeakReference<>(bar));
+            setInstallerField("sCenterRefStatic", center);
+            setInstallerField("sMidTabRef", new WeakReference<View>(null));
+            setInstallerField("sBuildSig", "");
+            setInstallerField("sSearchTabIndex", -1);
+            setInstallerField("sLastTabs", -1);
+            setInstallerField("sStableTabs", -1);
+            setInstallerField("sDensity", activity.getResources().getDisplayMetrics().density);
+            setInstallerField("sPlusHidden", false);
+            ((List<?>) getInstallerField("sVisibleButtons")).clear();
+            ((List<?>) getInstallerField("sAppliedOrder")).clear();
+            assertTrue((Boolean) invokePrivate("rebuildTabBar",
+                    new Class<?>[]{View.class}, bar));
+            bar.setOnTabSelectedListener(index -> invokePrivate("handleTabSelected",
+                    new Class<?>[]{View.class, int.class}, bar, index));
+            invokePrivate("setupTabSelectionSync",
+                    new Class<?>[]{RadioGroup.class, View.class}, radio, bar);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+
+            float density = activity.getResources().getDisplayMetrics().density;
+            int side = (int) Math.ceil(Os3FloatingMetrics.SIDE_MARGIN_DP * density);
+            float[] widthDps = {320f, 360f};
+            for (float widthDp : widthDps) {
+                for (boolean rtl : new boolean[]{false, true}) {
+                    int widthPx = Math.round(widthDp * density);
+                    host.setLayoutDirection(
+                            rtl ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
+                    layoutOs3Host(host, bar, center, widthPx, density);
+                    assertEquals(rtl ? View.LAYOUT_DIRECTION_RTL
+                            : View.LAYOUT_DIRECTION_LTR, bar.getLayoutDirection());
+                    assertTrue("width=" + widthDp + " left margin",
+                            bar.getLeft() >= side);
+                    assertTrue("width=" + widthDp + " right margin",
+                            bar.getRight() <= widthPx - side);
+                    Os3FloatingMetrics.Layout expected =
+                            Os3FloatingMetrics.computeLayout(
+                                    widthPx, 5, true, density, rtl);
+                    assertEquals(expected.barWidthPx, bar.getWidth());
+                    assertEquals(expected.barLeftPx, bar.getLeft());
+                    assertTrue(bar.getCenterGapVisible());
+                    assertPlusCenteredInsideCapsule(host, bar, center);
+                    for (int i = 0; i < bar.getTabCount(); i++) {
+                        View tab = bar.tabViewAt(i);
+                        assertNotNull(tab);
+                        assertTrue(tab.getWidth() > 0);
+                        assertTrue(tab.getLeft() >= 0);
+                        assertTrue(tab.getRight() <= bar.getWidth());
+                    }
+
+                    HeyboxPrefs.setBoolean(App.KEY_HIDE_ADD, true);
+                    invokePrivate("applyOs3BarMode",
+                            new Class<?>[]{RadioGroup.class, Os3FloatingBar.class}, radio, bar);
+                    layoutOs3Host(host, bar, center, widthPx, density);
+                    assertFalse(bar.getCenterGapVisible());
+                    assertEquals(View.GONE, center.getVisibility());
+                    Os3FloatingMetrics.Layout hidden =
+                            Os3FloatingMetrics.computeLayout(
+                                    widthPx, 5, false, density, rtl);
+                    assertEquals(hidden.barWidthPx, bar.getWidth());
+                    assertEquals(hidden.barLeftPx, bar.getLeft());
+                    assertTrue(bar.getLeft() >= side);
+                    assertTrue(bar.getRight() <= widthPx - side);
+                    HeyboxPrefs.setBoolean(App.KEY_HIDE_ADD, false);
+                    invokePrivate("applyOs3BarMode",
+                            new Class<?>[]{RadioGroup.class, Os3FloatingBar.class}, radio, bar);
+                    layoutOs3Host(host, bar, center, widthPx, density);
+                }
+            }
+
+            int tapWidthPx = Math.round(320f * density);
+            host.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+            layoutOs3Host(host, bar, center, tapWidthPx, density);
+            View firstTab = bar.tabViewAt(0);
+            dispatchTap(host,
+                    bar.getLeft() + firstTab.getLeft() + firstTab.getWidth() / 2f,
+                    bar.getTop() + firstTab.getTop() + firstTab.getHeight() / 2f);
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+            assertEquals(ID_SECOND, radio.getCheckedRadioButtonId());
+            assertEquals(0, bar.getSelectedIndex());
+            assertSettledAtTab(bar, 0);
+        } finally {
+            appInfo.flags = originalFlags;
+            appInfoApp.flags = originalAppFlags;
+        }
+    }
+
+    private static void layoutOs3Host(ViewGroup host, Os3FloatingBar bar, View center,
+                                      int widthPx, float density) {
+        int heightSpec = View.MeasureSpec.makeMeasureSpec(
+                Math.round(300f * density), View.MeasureSpec.AT_MOST);
+        host.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                heightSpec);
+        host.layout(0, 0, widthPx, host.getMeasuredHeight());
+        invokePrivate("layoutOs3Bar",
+                new Class<?>[]{ViewGroup.class, Os3FloatingBar.class, View.class},
+                host, bar, center);
+        host.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                heightSpec);
+        host.layout(0, 0, widthPx, host.getMeasuredHeight());
+    }
+
     private static String tabLabel(Os3FloatingBar bar, int index) {
         View tab = bar.tabViewAt(index);
         assertNotNull(tab);
@@ -1183,6 +1461,28 @@ public class Os3InstallerTest {
     private static void dispatchMotion(View host, long downTime, long eventTime,
                                        int action, float x, float y) {
         MotionEvent event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
+        host.dispatchTouchEvent(event);
+        event.recycle();
+    }
+
+    private static void dispatchPointers(View host, long downTime, long eventTime,
+                                         int action, int[] ids, float[] xs, float[] ys) {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[ids.length];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+            prop.id = ids[i];
+            prop.toolType = MotionEvent.TOOL_TYPE_FINGER;
+            props[i] = prop;
+            MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+            coord.x = xs[i];
+            coord.y = ys[i];
+            coord.pressure = 1f;
+            coord.size = 1f;
+            coords[i] = coord;
+        }
+        MotionEvent event = MotionEvent.obtain(downTime, eventTime, action, ids.length,
+                props, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         host.dispatchTouchEvent(event);
         event.recycle();
     }
@@ -1419,6 +1719,9 @@ public class Os3InstallerTest {
 
     private static void resetInstallerState() {
         setInstallerField("sHostRef", null);
+        setInstallerField("sCandidateMainRef", null);
+        setInstallerField("sCandidateRequestId", 0L);
+        setInstallerField("sRequestSeq", 0L);
         setInstallerField("sCenterRefStatic", null);
         setInstallerField("sMidTabRef", new WeakReference<View>(null));
         setInstallerField("sRadioBarRef", new WeakReference<RadioGroup>(null));

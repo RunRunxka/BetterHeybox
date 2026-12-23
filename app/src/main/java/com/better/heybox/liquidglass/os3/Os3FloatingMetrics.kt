@@ -1,5 +1,6 @@
 package com.better.heybox.liquidglass.os3
 
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -13,6 +14,7 @@ internal object Os3FloatingMetrics {
 
     const val BAR_HEIGHT_DP = 64f
     const val BAR_PADDING_DP = 4f
+    const val SIDE_MARGIN_DP = 12f
     const val INDICATOR_HEIGHT_DP = 56f
     const val MIN_TAB_WIDTH_DP = 76f
     const val CENTER_SLOT_DP = 64f
@@ -68,13 +70,20 @@ internal object Os3FloatingMetrics {
         val baseTab = (MIN_TAB_WIDTH_DP * den).roundToInt()
         val baseSlot = max(baseTab, (CENTER_SLOT_DP * den).roundToInt())
         val showPlus = plusVisible && tabCount > 0
+        // 可用宽度内左右至少各留 12dp；向上取整避免小数密度下不足 12dp。
+        val sideMargin = ceil(SIDE_MARGIN_DP * den).toInt()
         val desiredWidth = if (tabCount > 0) {
             tabCount * baseTab + padding * 2 + (if (showPlus) baseSlot else 0)
         } else {
             0
         }
+        val maxBarWidth = if (availableWidthPx > 0) {
+            max(0, availableWidthPx - sideMargin * 2)
+        } else {
+            desiredWidth
+        }
         val barWidth = if (tabCount > 0) {
-            if (availableWidthPx > 0) min(desiredWidth, availableWidthPx) else desiredWidth
+            if (availableWidthPx > 0) min(desiredWidth, maxBarWidth) else desiredWidth
         } else {
             0
         }
