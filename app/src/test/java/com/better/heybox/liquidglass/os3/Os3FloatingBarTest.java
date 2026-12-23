@@ -87,14 +87,13 @@ public class Os3FloatingBarTest {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         Os3FloatingBar bar = attachBar(activity, 2, false);
         bar.setSelectedIndex(1);
-        assertNotNull(animator(bar));
-        idleFor(32);
-        assertNotNull("按 DOWN 不应中断过渡动画", animator(bar));
+        assertNotNull("选择应启动过渡动画", animator(bar));
 
         View tab = bar.tabViewAt(1);
         float x = tab.getLeft() + tab.getWidth() / 2f;
         float y = tab.getTop() + tab.getHeight() / 2f;
         long now = SystemClock.uptimeMillis();
+        // Robolectric 的 idleFor 可能直接跑完动画，推进时钟前先断言 DOWN 未打断动画。
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x, y);
         assertNotNull("按 DOWN 不应中断过渡动画", animator(bar));
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_UP, x, y);
@@ -110,15 +109,16 @@ public class Os3FloatingBarTest {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         Os3FloatingBar bar = attachBar(activity, 2, false);
         bar.setSelectedIndex(1);
-        idleFor(32);
-        assertNotNull(animator(bar));
+        assertNotNull("选择应启动过渡动画", animator(bar));
 
         View tab = bar.tabViewAt(1);
         float x = tab.getLeft() + tab.getWidth() / 2f;
         float y = tab.getTop() + tab.getHeight() / 2f;
         long now = SystemClock.uptimeMillis();
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x, y);
+        assertNotNull("按 DOWN 不应中断过渡动画", animator(bar));
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_CANCEL, x, y);
+        assertNotNull("取消后应继续回弹动画", animator(bar));
         idleFor(400);
 
         assertEquals(1, bar.getSelectedIndex());
