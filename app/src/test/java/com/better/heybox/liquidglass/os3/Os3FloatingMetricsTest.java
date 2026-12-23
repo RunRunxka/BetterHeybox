@@ -16,54 +16,186 @@ public class Os3FloatingMetricsTest {
         assertEquals(312, layout.barWidthPx);
         assertEquals(344, layout.barLeftPx);
         assertEquals(64, layout.barHeightPx);
-        assertEquals(76f, layout.tabWidthPx, 0.001f);
+        assertEquals(76f, layout.leftTabWidthPx, 0.001f);
+        assertEquals(76f, layout.rightTabWidthPx, 0.001f);
         assertFalse(layout.plusVisible);
     }
 
     @Test
-    public void layout_reservesTrailingPlusSpaceAndCentersGroup() {
+    public void layout_centersPlusSlotInsideCapsuleWithoutTrailingReserve() {
         Os3FloatingMetrics.Layout layout =
                 Os3FloatingMetrics.computeLayout(1000, 4, true, 1f);
 
-        assertEquals(312, layout.barWidthPx);
-        assertEquals(312, layout.barLeftPx);
+        assertEquals(388, layout.barWidthPx);
+        assertEquals(306, layout.barLeftPx);
         assertTrue(layout.plusVisible);
-        assertEquals(56, layout.plusSizePx);
-        assertEquals(632, layout.plusLeftPx);
-        assertEquals(4, layout.plusTopPx);
+        assertEquals(76f, layout.leftTabWidthPx, 0.001f);
+        assertEquals(76f, layout.rightTabWidthPx, 0.001f);
+        assertEquals(76, layout.plusWidthPx);
+        assertEquals(64, layout.plusHeightPx);
+        assertEquals(0, layout.plusTopPx);
+        assertEquals(462, layout.plusLeftPx);
+        assertEquals(layout.barLeftPx + layout.barWidthPx / 2,
+                layout.plusLeftPx + layout.plusWidthPx / 2);
+
+        Os3FloatingMetrics.Slots slots =
+                Os3FloatingMetrics.computeSlots(layout.barWidthPx, 4, true, 1f, false);
+        assertEquals(2, slots.gapIndex);
+        assertEquals(slots.gapLeftPx, layout.plusLeftPx - layout.barLeftPx);
+        assertEquals(slots.gapRightPx - slots.gapLeftPx, layout.plusWidthPx);
+        assertTrue(slots.tabBounds[1][1] <= slots.gapLeftPx);
+        assertTrue(slots.tabBounds[2][0] >= slots.gapRightPx);
     }
 
     @Test
-    public void layout_rtlMirrorsCapsuleAndPlusWithoutOverlap() {
+    public void layout_hidesPlusWithoutLeavingEmptySlot() {
+        Os3FloatingMetrics.Layout hidden =
+                Os3FloatingMetrics.computeLayout(1000, 4, false, 1f);
+
+        assertFalse(hidden.plusVisible);
+        assertEquals(0, hidden.plusWidthPx);
+        assertEquals(0, hidden.plusHeightPx);
+        assertEquals(312, hidden.barWidthPx);
+        Os3FloatingMetrics.Slots slots =
+                Os3FloatingMetrics.computeSlots(hidden.barWidthPx, 4, false, 1f, false);
+        assertEquals(-1, slots.gapIndex);
+        assertEquals(0, slots.gapLeftPx);
+        assertEquals(0, slots.gapRightPx);
+        for (int i = 0; i < 4; i++) {
+            assertEquals(76, slots.tabBounds[i][1] - slots.tabBounds[i][0]);
+        }
+    }
+
+    @Test
+    public void layout_rtlKeepsPlusCenteredAndMirrorsTabs() {
         Os3FloatingMetrics.Layout ltr =
                 Os3FloatingMetrics.computeLayout(1000, 4, true, 1f, false);
         Os3FloatingMetrics.Layout rtl =
                 Os3FloatingMetrics.computeLayout(1000, 4, true, 1f, true);
 
-        assertTrue(ltr.plusLeftPx >= ltr.barLeftPx + ltr.barWidthPx);
-        assertTrue(rtl.plusLeftPx + rtl.plusSizePx <= rtl.barLeftPx);
-        assertEquals(376, rtl.barLeftPx);
-        assertEquals(312, rtl.plusLeftPx);
+        assertEquals(ltr.barWidthPx, rtl.barWidthPx);
+        assertEquals(ltr.barLeftPx, rtl.barLeftPx);
+        assertEquals(ltr.plusLeftPx, rtl.plusLeftPx);
+        assertEquals(rtl.barLeftPx + rtl.barWidthPx / 2,
+                rtl.plusLeftPx + rtl.plusWidthPx / 2);
 
-        Os3FloatingMetrics.Layout narrowLtr =
-                Os3FloatingMetrics.computeLayout(360, 4, true, 1f, false);
-        Os3FloatingMetrics.Layout narrowRtl =
-                Os3FloatingMetrics.computeLayout(360, 4, true, 1f, true);
-        assertTrue(narrowLtr.plusLeftPx >= narrowLtr.barLeftPx + narrowLtr.barWidthPx);
-        assertTrue(narrowRtl.plusLeftPx + narrowRtl.plusSizePx <= narrowRtl.barLeftPx);
-        assertEquals(64, narrowRtl.barLeftPx);
-        assertEquals(0, narrowRtl.plusLeftPx);
+        Os3FloatingMetrics.Slots slots =
+                Os3FloatingMetrics.computeSlots(rtl.barWidthPx, 4, true, 1f, true);
+        assertEquals(slots.gapLeftPx, rtl.plusLeftPx - rtl.barLeftPx);
+        assertTrue(slots.tabBounds[0][0] > slots.tabBounds[3][0]);
+        for (int i = 0; i < 4; i++) {
+            int[] bounds = slots.tabBounds[i];
+            assertTrue(bounds[1] <= slots.gapLeftPx || bounds[0] >= slots.gapRightPx);
+        }
     }
 
     @Test
-    public void layout_shrinksTabsWhenScreenIsNarrow() {
+    public void layout_shrinksTabsAndCenterSlotProportionallyWhenNarrow() {
         Os3FloatingMetrics.Layout layout =
                 Os3FloatingMetrics.computeLayout(360, 4, true, 1f);
 
-        assertEquals(296, layout.barWidthPx);
+        assertEquals(360, layout.barWidthPx);
         assertEquals(0, layout.barLeftPx);
-        assertEquals(72f, layout.tabWidthPx, 0.001f);
-        assertEquals(304, layout.plusLeftPx);
+        assertEquals(141f / 2f, layout.leftTabWidthPx, 0.001f);
+        assertEquals(141f / 2f, layout.rightTabWidthPx, 0.001f);
+        assertEquals(70, layout.plusWidthPx);
+        assertEquals(layout.barWidthPx / 2,
+                layout.plusLeftPx + layout.plusWidthPx / 2);
+
+        Os3FloatingMetrics.Layout hidden =
+                Os3FloatingMetrics.computeLayout(360, 4, false, 1f);
+        assertEquals(312, hidden.barWidthPx);
+        assertEquals(24, hidden.barLeftPx);
+        assertEquals(76f, hidden.leftTabWidthPx, 0.001f);
+        assertEquals(76f, hidden.rightTabWidthPx, 0.001f);
+    }
+
+    @Test
+    public void layout_twoTabsWithPlusStillCentersSlot() {
+        Os3FloatingMetrics.Layout layout =
+                Os3FloatingMetrics.computeLayout(1000, 2, true, 1f);
+
+        assertEquals(236, layout.barWidthPx);
+        assertEquals(382, layout.barLeftPx);
+        assertEquals(layout.barLeftPx + layout.barWidthPx / 2,
+                layout.plusLeftPx + layout.plusWidthPx / 2);
+    }
+
+    @Test
+    public void layout_searchItemAtFirstMiddleLastKeepsCenterSlotCentered() {
+        int[] realCounts = {2, 4, 6};
+        int[] availableWidths = {1000, 360};
+        boolean[] rtlModes = {false, true};
+        for (int realCount : realCounts) {
+            int total = realCount + 1;
+            int[] searchPositions = {0, total / 2, total - 1};
+            for (int searchIndex : searchPositions) {
+                for (int available : availableWidths) {
+                    for (boolean rtl : rtlModes) {
+                        Os3FloatingMetrics.Layout layout =
+                                Os3FloatingMetrics.computeLayout(
+                                        available, total, true, 1f, rtl);
+                        int expectedDesired = (total + 1) * 76 + 8;
+                        assertEquals(Math.min(available, expectedDesired),
+                                layout.barWidthPx);
+                        assertTrue(layout.plusVisible);
+                        assertEquals(layout.barLeftPx * 2 + layout.barWidthPx,
+                                layout.plusLeftPx * 2 + layout.plusWidthPx);
+
+                        Os3FloatingMetrics.Slots slots =
+                                Os3FloatingMetrics.computeSlots(
+                                        layout.barWidthPx, total, true, 1f, rtl);
+                        assertEquals((total + 1) / 2, slots.gapIndex);
+                        assertEquals(layout.barWidthPx,
+                                slots.gapLeftPx + slots.gapRightPx);
+                        assertEquals(layout.plusLeftPx - layout.barLeftPx,
+                                slots.gapLeftPx);
+                        int[] searchBounds = slots.tabBounds[searchIndex];
+                        assertTrue(searchBounds[1] > searchBounds[0]);
+                        for (int i = 0; i < total; i++) {
+                            int[] bounds = slots.tabBounds[i];
+                            assertTrue(bounds[1] > bounds[0]);
+                            assertTrue(bounds[1] <= slots.gapLeftPx
+                                    || bounds[0] >= slots.gapRightPx);
+                        }
+                        int leftCount = (total + 1) / 2;
+                        int leftMin = Integer.MAX_VALUE;
+                        int leftMax = 0;
+                        int rightMin = Integer.MAX_VALUE;
+                        int rightMax = 0;
+                        for (int i = 0; i < total; i++) {
+                            int width = slots.tabBounds[i][1] - slots.tabBounds[i][0];
+                            if (i < leftCount) {
+                                leftMin = Math.min(leftMin, width);
+                                leftMax = Math.max(leftMax, width);
+                            } else {
+                                rightMin = Math.min(rightMin, width);
+                                rightMax = Math.max(rightMax, width);
+                            }
+                        }
+                        assertTrue(leftMax - leftMin <= 1);
+                        if (rightMax > 0) {
+                            assertTrue(rightMax - rightMin <= 1);
+                            assertEquals(layout.rightTabWidthPx, (float) rightMin, 1.01f);
+                        }
+                        assertEquals(layout.leftTabWidthPx, (float) leftMin, 1.01f);
+                        if (searchIndex < leftCount) {
+                            if (!rtl) {
+                                assertTrue(searchBounds[1] <= slots.gapLeftPx);
+                            } else {
+                                assertTrue(searchBounds[0] >= slots.gapRightPx);
+                            }
+                        } else {
+                            if (!rtl) {
+                                assertTrue(searchBounds[0] >= slots.gapRightPx);
+                            } else {
+                                assertTrue(searchBounds[1] <= slots.gapLeftPx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -74,7 +206,8 @@ public class Os3FloatingMetricsTest {
         assertEquals(936, layout.barWidthPx);
         assertEquals(72, layout.barLeftPx);
         assertEquals(192, layout.barHeightPx);
-        assertEquals(228f, layout.tabWidthPx, 0.001f);
+        assertEquals(228f, layout.leftTabWidthPx, 0.001f);
+        assertEquals(228f, layout.rightTabWidthPx, 0.001f);
     }
 
     @Test

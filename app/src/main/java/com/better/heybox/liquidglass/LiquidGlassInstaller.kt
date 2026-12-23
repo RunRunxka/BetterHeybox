@@ -2570,7 +2570,7 @@ object LiquidGlassInstaller {
                 available, bar.tabCount, showPlus, den, rtl)
             val barLp = bar.getLayoutParams() as? FrameLayout.LayoutParams
                 ?: FrameLayout.LayoutParams(0, 0)
-            var changed = false
+            var changed = bar.setCenterGapVisible(showPlus)
             val barGravity = Gravity.TOP or Gravity.LEFT
             if (barLp.width != layout.barWidthPx
                 || barLp.height != layout.barHeightPx
@@ -2586,22 +2586,31 @@ object LiquidGlassInstaller {
                 bar.setLayoutParams(barLp)
                 changed = true
             }
-            if (showPlus && center != null) {
-                val centerLp = center.getLayoutParams() as? FrameLayout.LayoutParams
-                    ?: FrameLayout.LayoutParams(0, 0)
-                if (centerLp.width != layout.plusSizePx
-                    || centerLp.height != layout.plusSizePx
-                    || centerLp.leftMargin != layout.plusLeftPx
-                    || centerLp.topMargin != layout.plusTopPx
-                    || centerLp.gravity != barGravity
+            if (center != null) {
+                if (center.getElevation() != bar.getElevation()
+                    || center.getTranslationZ() != bar.getTranslationZ()
                 ) {
-                    centerLp.width = layout.plusSizePx
-                    centerLp.height = layout.plusSizePx
-                    centerLp.leftMargin = layout.plusLeftPx
-                    centerLp.topMargin = layout.plusTopPx
-                    centerLp.gravity = barGravity
-                    center.setLayoutParams(centerLp)
+                    center.setElevation(bar.getElevation())
+                    center.setTranslationZ(bar.getTranslationZ())
                     changed = true
+                }
+                if (showPlus) {
+                    val centerLp = center.getLayoutParams() as? FrameLayout.LayoutParams
+                        ?: FrameLayout.LayoutParams(0, 0)
+                    if (centerLp.width != layout.plusWidthPx
+                        || centerLp.height != layout.plusHeightPx
+                        || centerLp.leftMargin != layout.plusLeftPx
+                        || centerLp.topMargin != layout.plusTopPx
+                        || centerLp.gravity != barGravity
+                    ) {
+                        centerLp.width = layout.plusWidthPx
+                        centerLp.height = layout.plusHeightPx
+                        centerLp.leftMargin = layout.plusLeftPx
+                        centerLp.topMargin = layout.plusTopPx
+                        centerLp.gravity = barGravity
+                        center.setLayoutParams(centerLp)
+                        changed = true
+                    }
                 }
             }
             return changed

@@ -52,6 +52,8 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
 
     private var mColors = Os3FloatingColors.resolve(context)
     private var mSelected = 0
+    private var mCenterGapVisible = false
+    private var mSlots: Os3FloatingMetrics.Slots? = null
 
     var onTabSelectedListener: OnTabSelectedListener? = null
 
@@ -68,6 +70,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
             return
         }
         mDensity = density
+        mSlots = null
         mBarHeightPx = (Os3FloatingMetrics.BAR_HEIGHT_DP * density).roundToInt()
         mBarPaddingPx = (Os3FloatingMetrics.BAR_PADDING_DP * density).roundToInt()
         mIndicatorHeightPx = (Os3FloatingMetrics.INDICATOR_HEIGHT_DP * density).roundToInt()
@@ -96,6 +99,20 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     val tabCount: Int
         get() = mHolders.size
 
+    val centerGapVisible: Boolean
+        get() = mCenterGapVisible
+
+    fun setCenterGapVisible(visible: Boolean): Boolean {
+        if (mCenterGapVisible == visible) {
+            return false
+        }
+        mCenterGapVisible = visible
+        mSlots = null
+        requestLayout()
+        invalidate()
+        return true
+    }
+
     var selectedIndex: Int
         get() = mSelected
         set(value) {
@@ -115,6 +132,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     fun setTabs(items: List<TabItem>) {
         removeAllViews()
         mHolders.clear()
+        mSlots = null
         items.forEachIndexed { index, item ->
             val holder = createTab(index, item)
             mHolders.add(holder)
@@ -194,25 +212,35 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         requestLayout()
     }
 
+    private fun isRtl(): Boolean = layoutDirection == View.LAYOUT_DIRECTION_RTL
+
+    private fun slotsFor(widthPx: Int): Os3FloatingMetrics.Slots =
+        Os3FloatingMetrics.computeSlots(
+            widthPx, mHolders.size, mCenterGapVisible, mDensity, isRtl())
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (mDensity != context.resources.displayMetrics.density) {
             updateMetrics()
         }
-        val desiredWidth = mHolders.size * (Os3FloatingMetrics.MIN_TAB_WIDTH_DP * mDensity).roundToInt() +
-                paddingLeft + paddingRight
+        val count = mHolders.size
+        val baseTab = (Os3FloatingMetrics.MIN_TAB_WIDTH_DP * mDensity).roundToInt()
+        val baseSlot = maxOf(baseTab,
+            (Os3FloatingMetrics.CENTER_SLOT_DP * mDensity).roundToInt())
+        val showGap = mCenterGapVisible && count > 0
+        val desiredWidth = count * baseTab +
+                (if (showGap) baseSlot else 0) + paddingLeft + paddingRight
         val width = resolveSize(desiredWidth, widthMeasureSpec)
         val height = resolveSize(mBarHeightPx, heightMeasureSpec)
         setMeasuredDimension(width, height)
-        val count = mHolders.size
+        val slots = slotsFor(width)
+        mSlots = slots
         if (count <= 0) {
             return
         }
-        val contentWidth = (width - paddingLeft - paddingRight).coerceAtLeast(0)
         val innerHeight = (height - paddingTop - paddingBottom).coerceAtLeast(0)
         for (i in 0 until count) {
-            val left = (contentWidth.toFloat() * i / count).roundToInt()
-            val right = (contentWidth.toFloat() * (i + 1) / count).roundToInt()
-            val tabWidth = (right - left).coerceAtLeast(0)
+            val bounds = slots.tabBounds[i]
+            val tabWidth = (bounds[1] - bounds[0]).coerceAtLeast(0)
             mHolders[i].view.measure(
                 MeasureSpec.makeMeasureSpec(tabWidth, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(innerHeight, MeasureSpec.EXACTLY)
@@ -225,12 +253,13 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         if (count <= 0) {
             return
         }
-        val contentWidth = (width - paddingLeft - paddingRight).coerceAtLeast(0)
+        val slots = slotsFor(width)
+        mSlots = slots
         val innerHeight = (height - paddingTop - paddingBottom).coerceAtLeast(0)
         for (i in 0 until count) {
-            val left = paddingLeft + (contentWidth.toFloat() * i / count).roundToInt()
-            val right = paddingLeft + (contentWidth.toFloat() * (i + 1) / count).roundToInt()
-            mHolders[i].view.layout(left, paddingTop, right, paddingTop + innerHeight)
+            val bounds = slots.tabBounds[i]
+            mHolders[i].view.layout(
+                bounds[0], paddingTop, bounds[1], paddingTop + innerHeight)
         }
     }
 
@@ -242,16 +271,18 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     override fun dispatchDraw(canvas: Canvas) {
         val count = mHolders.size
         if (count > 0) {
-            val contentWidth = (width - paddingLeft - paddingRight).coerceAtLeast(0)
-            val tabWidth = contentWidth.toFloat() / count
-            val left = paddingLeft + tabWidth * mSelected
-            val right = paddingLeft + tabWidth * (mSelected + 1)
-            val top = paddingTop.toFloat()
-            val bottom = top + mIndicatorHeightPx.toFloat()
-            val radius = min(right - left, bottom - top) / 2f
-            mIndicatorRect.set(left, top, right, bottom)
-            mIndicatorPaint.color = mColors.indicatorColor
-            canvas.drawRoundRect(mIndicatorRect, radius, radius, mIndicatorPaint)
+            val slots = mSlots ?: slotsFor(width).also { mSlots = it }
+            val bounds = slots.tabBounds.getOrNull(mSelected)
+            if (bounds != null) {
+                val left = bounds[0].toFloat()
+                val right = bounds[1].toFloat()
+                val top = paddingTop.toFloat()
+                val bottom = top + mIndicatorHeightPx.toFloat()
+                val radius = min(right - left, bottom - top) / 2f
+                mIndicatorRect.set(left, top, right, bottom)
+                mIndicatorPaint.color = mColors.indicatorColor
+                canvas.drawRoundRect(mIndicatorRect, radius, radius, mIndicatorPaint)
+            }
         }
         super.dispatchDraw(canvas)
     }

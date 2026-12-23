@@ -69,6 +69,53 @@ public class Os3FloatingBarTest {
     }
 
     @Test
+    public void centerGapLayoutCentersSlotAndCollapsesWhenHidden() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = new Os3FloatingBar(activity);
+        bar.setTabs(Arrays.asList(
+                new Os3FloatingBar.TabItem("首页", null),
+                new Os3FloatingBar.TabItem("热点", null),
+                new Os3FloatingBar.TabItem("游戏库", null),
+                new Os3FloatingBar.TabItem("我", null)));
+        float density = bar.getContext().getResources().getDisplayMetrics().density;
+        int baseTab = Math.round(Os3FloatingMetrics.MIN_TAB_WIDTH_DP * density);
+        int baseSlot = Math.max(baseTab,
+                Math.round(Os3FloatingMetrics.CENTER_SLOT_DP * density));
+        int padding = Math.round(Os3FloatingMetrics.BAR_PADDING_DP * density);
+        assertTrue(bar.setCenterGapVisible(true));
+        assertTrue(bar.getCenterGapVisible());
+
+        bar.measure(
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int visibleWidth = 4 * baseTab + baseSlot + 2 * padding;
+        assertEquals(visibleWidth, bar.getMeasuredWidth());
+        bar.layout(0, 0, visibleWidth, bar.getMeasuredHeight());
+        View tab0 = bar.tabViewAt(0);
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        View tab3 = bar.tabViewAt(3);
+        assertEquals(baseTab, tab0.getWidth());
+        assertEquals(baseTab, tab1.getWidth());
+        assertEquals(baseTab, tab2.getWidth());
+        assertEquals(baseTab, tab3.getWidth());
+        assertTrue(tab1.getRight() <= tab2.getLeft());
+        assertEquals(visibleWidth, tab1.getRight() + tab2.getLeft());
+
+        assertTrue(bar.setCenterGapVisible(false));
+        assertFalse(bar.getCenterGapVisible());
+        bar.measure(
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int hiddenWidth = 4 * baseTab + 2 * padding;
+        assertEquals(hiddenWidth, bar.getMeasuredWidth());
+        assertTrue(hiddenWidth < visibleWidth);
+        bar.layout(0, 0, hiddenWidth, bar.getMeasuredHeight());
+        assertEquals(tab1.getRight(), tab2.getLeft());
+        assertEquals(baseTab, bar.tabViewAt(0).getWidth());
+    }
+
+    @Test
     public void densityChangeRecomputesMetricsAndLayout() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         Os3FloatingBar bar = new Os3FloatingBar(activity);
