@@ -3,6 +3,7 @@ package com.better.heybox.liquidglass.os3;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -30,15 +31,19 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowChoreographer;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -48,6 +53,27 @@ import java.util.concurrent.atomic.AtomicInteger;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, application = Application.class)
 public class Os3FloatingBarTest {
+
+    private static final long FRAME_DELAY_MS = 16L;
+
+    private boolean mChoreographerPausedBefore;
+    private Duration mChoreographerFrameDelayBefore;
+
+    @Before
+    public void pauseChoreographerForDeterministicFrames() {
+        // Robolectric 默认未暂停 Choreographer：注册帧回调会按帧延迟自动推进系统时钟并立即执行帧，
+        // 动画会在 dispatch/idleFor 中直接跑到终点。暂停后改由 idleFor 按 16ms 帧延迟精确推进。
+        mChoreographerPausedBefore = ShadowChoreographer.isPaused();
+        mChoreographerFrameDelayBefore = ShadowChoreographer.getFrameDelay();
+        ShadowChoreographer.setPaused(true);
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(FRAME_DELAY_MS));
+    }
+
+    @After
+    public void restoreChoreographer() {
+        ShadowChoreographer.setPaused(mChoreographerPausedBefore);
+        ShadowChoreographer.setFrameDelay(mChoreographerFrameDelayBefore);
+    }
 
     @Test
     public void setTabsAndSelectionUpdateStaticIndicatorState() {
@@ -103,7 +129,7 @@ public class Os3FloatingBarTest {
         float x = tab.getLeft() + tab.getWidth() / 2f;
         float y = tab.getTop() + tab.getHeight() / 2f;
         long now = SystemClock.uptimeMillis();
-        // Robolectric 的 idleFor 可能直接跑完动画，推进时钟前先断言 DOWN 未打断动画。
+        // 固定 16ms 帧推进前先断言 DOWN 未打断动画。
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x, y);
         assertNotNull("按 DOWN 不应中断过渡动画", animator(bar));
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_UP, x, y);
@@ -852,11 +878,7 @@ public class Os3FloatingBarTest {
         root.addView(bar, new FrameLayout.LayoutParams(
                 widthPx, ViewGroup.LayoutParams.WRAP_CONTENT));
         activity.setContentView(root);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        bar.measure(
-                View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        bar.layout(0, 0, bar.getMeasuredWidth(), bar.getMeasuredHeight());
+        stabilizeLayout(bar);
         assertEquals(widthPx, bar.getWidth());
         AtomicInteger calls = new AtomicInteger();
         bar.setOnTabSelectedListener(index -> {
@@ -1216,8 +1238,12 @@ public class Os3FloatingBarTest {
         float rightX = tab3.getRight() - 2f;
         long down = SystemClock.uptimeMillis();
         dispatch(bar, down, down, MotionEvent.ACTION_DOWN, centerX(tab0), y);
+        long firstMove = SystemClock.uptimeMillis();
+        dispatch(bar, firstMove, firstMove, MotionEvent.ACTION_MOVE, rightX, y);
+        // 先推进 16ms 首帧，使 ValueAnimator 的 startTime 与统一帧时钟对齐。
+        idleFor(FRAME_DELAY_MS);
         long tickerStart = SystemClock.uptimeMillis();
-        int step = 0;
+        int step = 1;
         while (SystemClock.uptimeMillis() - tickerStart < 9800L) {
             float x = (step % 2 == 0) ? rightX : leftX;
             step++;
@@ -1235,8 +1261,12 @@ public class Os3FloatingBarTest {
         float finalX = (step % 2 == 0) ? rightX : leftX;
         long finalTime = SystemClock.uptimeMillis();
         dispatch(bar, finalTime, finalTime, MotionEvent.ACTION_MOVE, finalX, y);
+        Object beforeWindowEnd = animator(bar);
+        assertNotNull(beforeWindowEnd);
         idleFor(remaining + 64L);
-        assertNotNull("跨 10 秒窗口后应续帧", animator(bar));
+        Object continued = animator(bar);
+        assertNotNull("跨 10 秒窗口后应续帧", continued);
+        assertNotSame("跨 10 秒窗口后应替换旧驱动续帧", beforeWindowEnd, continued);
         RectF atBoundary = indicatorRect(bar);
         idleFor(64L);
         RectF after = indicatorRect(bar);
@@ -1401,13 +1431,7 @@ public class Os3FloatingBarTest {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         activity.setContentView(root);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        if (bar.getWidth() <= 0) {
-            bar.measure(
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            bar.layout(0, 0, bar.getMeasuredWidth(), bar.getMeasuredHeight());
-        }
+        stabilizeLayout(bar);
         assertNotNull(bar.tabViewAt(0));
         assertTrue(bar.tabViewAt(0).getWidth() > 0);
         return bar;
@@ -1441,16 +1465,26 @@ public class Os3FloatingBarTest {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         activity.setContentView(root);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        if (bar.getWidth() <= 0) {
-            bar.measure(
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            bar.layout(0, 0, bar.getMeasuredWidth(), bar.getMeasuredHeight());
-        }
+        stabilizeLayout(bar);
         assertNotNull(bar.tabViewAt(0));
         assertTrue(bar.tabViewAt(0).getWidth() > 0);
         return bar;
+    }
+
+    private static void stabilizeLayout(Os3FloatingBar bar) {
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(FRAME_DELAY_MS);
+        assertTrue("胶囊应已挂窗", bar.isAttachedToWindow());
+        assertTrue("胶囊应完成首次布局", bar.isLaidOut());
+        assertNotNull(bar.tabViewAt(0));
+        assertTrue("标签应完成首次布局", bar.tabViewAt(0).getWidth() > 0);
+        int width = bar.getWidth();
+        int height = bar.getHeight();
+        assertTrue("胶囊宽度应大于 0", width > 0);
+        assertTrue("胶囊高度应大于 0", height > 0);
+        idleFor(FRAME_DELAY_MS);
+        assertEquals("首帧后胶囊宽度应稳定", width, bar.getWidth());
+        assertEquals("首帧后胶囊高度应稳定", height, bar.getHeight());
     }
 
     private static void detach(Activity activity) {
@@ -1551,7 +1585,14 @@ public class Os3FloatingBarTest {
     }
 
     private static void idleFor(long millis) {
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS);
+        // Choreographer 已暂停：按 16ms 帧延迟逐帧推进，确保长间隔也逐帧采样。
+        long remaining = millis;
+        while (remaining > 0L) {
+            long step = Math.min(FRAME_DELAY_MS, remaining);
+            Shadows.shadowOf(Looper.getMainLooper())
+                    .idleFor(step, TimeUnit.MILLISECONDS);
+            remaining -= step;
+        }
     }
 
     private static Object animator(Os3FloatingBar bar) throws Exception {
