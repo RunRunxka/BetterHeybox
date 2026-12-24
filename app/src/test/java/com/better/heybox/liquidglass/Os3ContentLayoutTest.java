@@ -1562,6 +1562,678 @@ public class Os3ContentLayoutTest {
         assertEquals(listenerBaseline, attachListenerCount(scroll));
     }
 
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3ProfileHeaderClippedConsecutiveViewportUnlocksAndRestores() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int rootHeight = root.getHeight();
+        int headerHeight = Math.max(1, rootHeight / 4);
+        int viewportHeight = Math.max(1, rootHeight - headerHeight);
+        FrameLayout page = new FrameLayout(activity);
+        View header = new View(activity);
+        page.addView(header, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, headerHeight,
+                android.view.Gravity.TOP));
+        MeConsecutiveLayout viewport = new MeConsecutiveLayout(activity);
+        viewport.setClipToPadding(true);
+        for (int i = 0; i < 40; i++) {
+            View item = new View(activity);
+            item.setOnClickListener(v -> fixture.clicks.incrementAndGet());
+            viewport.addView(item, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 100));
+        }
+        FrameLayout.LayoutParams viewportLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, viewportHeight,
+                android.view.Gravity.TOP);
+        viewportLp.topMargin = headerHeight;
+        page.addView(viewport, viewportLp);
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("页头下方自定义联动滚动容器需可纵向滚动",
+                viewport.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals("页头裁剪的滚动页应解除 ABOVE", 0, aboveRule(content));
+        assertEquals("inset 应落到联动滚动容器",
+                inset, viewport.getPaddingBottom());
+        assertFalse(viewport.getClipToPadding());
+
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 5; round++) {
+            layoutOnce(fixture);
+            assertEquals(0, aboveRule(content));
+            assertEquals(inset, viewport.getPaddingBottom());
+            assertEquals("逐次布局不得重复写约束", writes,
+                    content.layoutParamWrites);
+        }
+
+        float x = host.getLeft() + Math.max(1f, bar.getLeft() / 2f);
+        float y = host.getTop() + bar.getTop() + bar.getHeight() / 2f;
+        dispatchTap(root, x, y);
+        assertTrue("透明宿主区域点击应落到页头下方内容",
+                fixture.clicks.get() > 0);
+        assertEquals(ID_FIRST, fixture.bar.getCheckedRadioButtonId());
+
+        int maxScroll = viewport.getScrollRange();
+        assertTrue(maxScroll > 0);
+        viewport.scrollTo(0, maxScroll);
+        View lastItem = viewport.getChildAt(viewport.getChildCount() - 1);
+        int lastBottom = topInRoot(lastItem, root) + lastItem.getHeight();
+        int capsuleTop = host.getTop() + bar.getTop();
+        assertEquals("实际滚到底时末项应停在胶囊上沿",
+                (double) capsuleTop, (double) lastBottom, 1.0);
+        viewport.scrollTo(0, 0);
+
+        View staticPage = new View(activity);
+        content.removeView(page);
+        content.addView(staticPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertEquals("切到静态页应恢复 ABOVE=host",
+                host.getId(), aboveRule(content));
+        assertEquals("切走应撤销自定义滚动容器补偿",
+                0, viewport.getPaddingBottom());
+        assertTrue(viewport.getClipToPadding());
+
+        content.removeView(staticPage);
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertEquals("切回我的页应重新解除 ABOVE", 0, aboveRule(content));
+        assertEquals("切回不得叠加补偿", inset, viewport.getPaddingBottom());
+        assertFalse(viewport.getClipToPadding());
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(activity);
+        LiquidGlassInstaller.applyGlassEnabled(activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(root);
+        assertNull(getInstallerField("sSnapshot"));
+        assertNull(host.getParent());
+        assertEquals("卸载恢复 ABOVE 原始底栏",
+                FakeIdResourcesShadow.ID_BAR, aboveRule(content));
+        assertEquals(0, viewport.getPaddingBottom());
+        assertTrue(viewport.getClipToPadding());
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3HeaderClippedScrollViewPassesTransparentSwipeToContent() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        int rootHeight = root.getHeight();
+        int headerHeight = Math.max(1, rootHeight / 4);
+        int viewportHeight = Math.max(1, rootHeight - headerHeight);
+        FrameLayout page = new FrameLayout(activity);
+        View header = new View(activity);
+        page.addView(header, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, headerHeight,
+                android.view.Gravity.TOP));
+        TrackingScrollView scroll = new TrackingScrollView(activity);
+        scroll.setClipToPadding(true);
+        scroll.setFillViewport(true);
+        addTallScrollContent(scroll, Math.max(4000, rootHeight * 4));
+        FrameLayout.LayoutParams scrollLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, viewportHeight,
+                android.view.Gravity.TOP);
+        scrollLp.topMargin = headerHeight;
+        page.addView(scroll, scrollLp);
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("页头下方滚动视图需可纵向滚动", scroll.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals("页头裁剪的滚动页应解除 ABOVE", 0, aboveRule(content));
+        assertEquals(inset, scroll.getPaddingBottom());
+        assertFalse(scroll.getClipToPadding());
+
+        float x = host.getLeft() + Math.max(1f, bar.getLeft() / 2f);
+        float y = host.getTop() + bar.getTop() + bar.getHeight() / 2f;
+        long downTime = SystemClock.uptimeMillis();
+        float step = Math.max(40f, ViewConfiguration.get(root.getContext())
+                .getScaledTouchSlop() * 2f);
+        float moveY1 = y - step;
+        float moveY2 = moveY1 - step;
+        dispatchMotion(root, downTime, downTime, MotionEvent.ACTION_DOWN, x, y);
+        dispatchMotion(root, downTime, downTime + 16L,
+                MotionEvent.ACTION_MOVE, x, moveY1);
+        dispatchMotion(root, downTime, downTime + 32L,
+                MotionEvent.ACTION_MOVE, x, moveY2);
+        dispatchMotion(root, downTime, downTime + 48L,
+                MotionEvent.ACTION_UP, x, moveY2);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertTrue("透明区域滑动手势应落到内容滚动视图",
+                scroll.actionSeen(MotionEvent.ACTION_MOVE));
+        assertTrue("内容应实际发生滚动", scroll.getScrollY() > 0);
+
+        ViewGroup list = (ViewGroup) scroll.getChildAt(0);
+        int maxScroll = list.getHeight() + scroll.getPaddingTop()
+                + scroll.getPaddingBottom() - scroll.getHeight();
+        assertTrue(maxScroll > 0);
+        scroll.scrollTo(0, maxScroll);
+        View lastItem = list.getChildAt(list.getChildCount() - 1);
+        int lastBottom = topInRoot(lastItem, root) + lastItem.getHeight();
+        int capsuleTop = host.getTop() + bar.getTop();
+        assertEquals("实际滚到底时末项应停在胶囊上沿",
+                (double) capsuleTop, (double) lastBottom, 1.0);
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3CustomWrapperWithSingleScrollChildUsesInnerViewport() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        int rootHeight = root.getHeight();
+        int headerHeight = Math.max(1, rootHeight / 4);
+        int dividerHeight = Math.max(1, rootHeight / 40);
+        int scrollTop = headerHeight + dividerHeight;
+        int scrollHeight = Math.max(1, rootHeight - scrollTop);
+        OuterScrollWrapper wrapper = new OuterScrollWrapper(activity);
+        View header = new View(activity);
+        wrapper.addView(header, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, headerHeight,
+                android.view.Gravity.TOP));
+        View divider = new View(activity);
+        FrameLayout.LayoutParams dividerLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dividerHeight,
+                android.view.Gravity.TOP);
+        dividerLp.topMargin = headerHeight;
+        wrapper.addView(divider, dividerLp);
+        TrackingScrollView scroll = new TrackingScrollView(activity);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(true);
+        addTallScrollContent(scroll, Math.max(4000, rootHeight * 4));
+        FrameLayout.LayoutParams scrollLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight,
+                android.view.Gravity.TOP);
+        scrollLp.topMargin = scrollTop;
+        wrapper.addView(scroll, scrollLp);
+        content.addView(wrapper, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("内层滚动视图需可纵向滚动", scroll.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals("带页头分隔的单滚动子项包装仍应解除 ABOVE",
+                0, aboveRule(content));
+        assertEquals("应使用内层滚动视口，而非单子项包装",
+                inset, scroll.getPaddingBottom());
+        assertEquals("外层包装不应被当作主滚动容器",
+                0, wrapper.getPaddingBottom());
+        assertFalse(scroll.getClipToPadding());
+        assertTrue("外层包装 clipToPadding 不应被改动",
+                wrapper.getClipToPadding());
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3FixedHeightHeaderClippedPageDoesNotOscillate() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int rootHeight = root.getHeight();
+        int headerHeight = Math.max(1, rootHeight * 624 / 1920);
+        int fixedPageHeight = Math.max(headerHeight + 1,
+                rootHeight * 1692 / 1920);
+        int listHeight = Math.max(headerHeight + 1,
+                rootHeight * 1488 / 1920);
+        FrameLayout fixedPage = new FrameLayout(activity);
+        View header = new View(activity);
+        fixedPage.addView(header, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, headerHeight,
+                android.view.Gravity.TOP));
+        TrackingScrollView list = new TrackingScrollView(activity);
+        list.setFillViewport(true);
+        list.setClipToPadding(true);
+        addTallScrollContent(list, Math.max(4000, rootHeight * 4));
+        FrameLayout.LayoutParams listLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, listHeight,
+                android.view.Gravity.TOP);
+        listLp.topMargin = headerHeight;
+        fixedPage.addView(list, listLp);
+        content.addView(fixedPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, fixedPageHeight,
+                android.view.Gravity.TOP));
+        layoutRoot(root);
+        assertTrue("固定页内的列表需可真实滚动",
+                list.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        assertEquals("固定高度裁剪页不得解除 ABOVE",
+                host.getId(), aboveRule(content));
+        assertEquals(0, list.getPaddingBottom());
+        assertTrue(list.getClipToPadding());
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮不得来回切换 ABOVE",
+                    host.getId(), aboveRule(content));
+            assertEquals("第 " + round + " 轮不得写入 inset",
+                    0, list.getPaddingBottom());
+            assertEquals("第 " + round + " 轮不得反复写约束",
+                    writes, content.layoutParamWrites);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3SingleScrollWrapperFixedButtonBlocksBehind() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        float density = root.getResources().getDisplayMetrics().density;
+        OuterScrollWrapper wrapper = new OuterScrollWrapper(fixture.activity);
+        TrackingScrollView list = new TrackingScrollView(fixture.activity);
+        list.setFillViewport(true);
+        list.setClipToPadding(true);
+        addTallScrollContent(list, Math.max(4000, root.getHeight() * 4));
+        wrapper.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        final int[] clicks = {0};
+        View button = new View(fixture.activity);
+        button.setOnClickListener(v -> clicks[0]++);
+        int buttonSize = Math.round(80f * density);
+        wrapper.addView(button, new FrameLayout.LayoutParams(
+                buttonSize, buttonSize,
+                android.view.Gravity.BOTTOM
+                        | android.view.Gravity.CENTER_HORIZONTAL));
+        content.addView(wrapper, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("包装内列表需可真实滚动", list.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        reflow(fixture);
+        ViewGroup host = fixture.host;
+        assertEquals("未选中包装内的固定按钮与胶囊重叠时应保留占位",
+                host.getId(), aboveRule(content));
+        assertEquals(0, list.getPaddingBottom());
+        assertTrue(list.getClipToPadding());
+        int capsuleTop = host.getTop() + fixture.os3Bar.getTop();
+        int capsuleBottom = capsuleTop + fixture.os3Bar.getHeight();
+        int centerY = topInRoot(button, root) + button.getHeight() / 2;
+        assertFalse("固定按钮中心不得落入胶囊矩形",
+                centerY >= capsuleTop && centerY < capsuleBottom);
+        dispatchTap(root, root.getWidth() / 2f, centerY);
+        assertEquals("固定按钮应可真实点击", 1, clicks[0]);
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3TwoSegmentConsecutiveScrollerUsesUniqueOuterInsetAndLastItemReachable() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        int rootHeight = root.getHeight();
+        MeConsecutiveLayout outer = new MeConsecutiveLayout(activity);
+        outer.setClipToPadding(true);
+        TrackingScrollView first = new TrackingScrollView(activity);
+        first.setFillViewport(true);
+        first.setClipToPadding(true);
+        addTallScrollContent(first, Math.max(4000, rootHeight * 4));
+        TrackingScrollView second = new TrackingScrollView(activity);
+        second.setFillViewport(true);
+        second.setClipToPadding(true);
+        addTallScrollContent(second, Math.max(4000, rootHeight * 4));
+        outer.addView(first, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, rootHeight)));
+        outer.addView(second, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, rootHeight)));
+        content.addView(outer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("第一段列表需可纵向滚动", first.canScrollVertically(1));
+        assertTrue("第二段列表需可纵向滚动", second.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals("双段滚动页应解除 ABOVE", 0, aboveRule(content));
+        assertEquals("inset 只应落到外层联动容器",
+                inset, outer.getPaddingBottom());
+        assertFalse(outer.getClipToPadding());
+        assertEquals("内层第一段不应被重复 inset", 0, first.getPaddingBottom());
+        assertEquals("内层第二段不应被重复 inset", 0, second.getPaddingBottom());
+        assertTrue(first.getClipToPadding());
+        assertTrue(second.getClipToPadding());
+
+        int maxOuterScroll = outer.getScrollRange();
+        assertTrue(maxOuterScroll > 0);
+        outer.scrollTo(0, maxOuterScroll);
+        ViewGroup secondList = (ViewGroup) second.getChildAt(0);
+        int maxInnerScroll = secondList.getHeight() + second.getPaddingTop()
+                + second.getPaddingBottom() - second.getHeight();
+        assertTrue(maxInnerScroll > 0);
+        second.scrollTo(0, maxInnerScroll);
+        View lastItem = secondList.getChildAt(secondList.getChildCount() - 1);
+        int lastBottom = topInRoot(lastItem, root) + lastItem.getHeight();
+        int capsuleTop = host.getTop() + bar.getTop();
+        assertEquals("双段滚动末项应停在胶囊上沿",
+                (double) capsuleTop, (double) lastBottom, 1.0);
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3FixedHeightListInsideStretchablePageDoesNotOscillate() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int rootHeight = root.getHeight();
+        int headerHeight = Math.max(1, rootHeight * 624 / 1920);
+        int listHeight = Math.max(1, rootHeight * 1100 / 1920);
+        FrameLayout page = new FrameLayout(activity);
+        View header = new View(activity);
+        page.addView(header, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, headerHeight,
+                android.view.Gravity.TOP));
+        TrackingScrollView list = new TrackingScrollView(activity);
+        list.setFillViewport(true);
+        list.setClipToPadding(true);
+        addTallScrollContent(list, Math.max(4000, rootHeight * 4));
+        FrameLayout.LayoutParams listLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, listHeight,
+                android.view.Gravity.TOP);
+        listLp.topMargin = headerHeight;
+        page.addView(list, listLp);
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("可伸展页内固定高列表需可滚动",
+                list.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        assertEquals("固定高列表实际底边不足以覆盖胶囊时不得解除 ABOVE",
+                host.getId(), aboveRule(content));
+        assertEquals(0, list.getPaddingBottom());
+        assertTrue(list.getClipToPadding());
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮保持 ABOVE=host",
+                    host.getId(), aboveRule(content));
+            assertEquals(0, list.getPaddingBottom());
+            assertEquals("第 " + round + " 轮不得反复写约束",
+                    writes, content.layoutParamWrites);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3WrapContentScrollViewFillingParentDoesNotOscillate() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int topMargin = 100;
+        int originalBottomPadding = 96;
+        int childContentHeight = 1528;
+        TrackingScrollView scroll = new TrackingScrollView(activity);
+        scroll.setClipToPadding(true);
+        scroll.setFillViewport(true);
+        scroll.setPadding(scroll.getPaddingLeft(), scroll.getPaddingTop(),
+                scroll.getPaddingRight(), originalBottomPadding);
+        addTallScrollContent(scroll, childContentHeight);
+        FrameLayout.LayoutParams scrollLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP);
+        scrollLp.topMargin = topMargin;
+        content.addView(scroll, scrollLp);
+        layoutRoot(root);
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        ViewGroup tallContent = (ViewGroup) scroll.getChildAt(0);
+        assertEquals("真实滚动子内容实测高度应为 1528",
+                childContentHeight, tallContent.getHeight());
+        assertEquals("反例 ScrollView 在占位态应填满可用高度 1592",
+                1592, scroll.getHeight());
+        scroll.scrollTo(0, 33);
+        assertEquals("扣除底部 padding 后应可实际滚动 32px",
+                32, scroll.getScrollY());
+        scroll.scrollTo(0, 0);
+        assertEquals(0, scroll.getScrollY());
+        assertEquals("WRAP_CONTENT 自身滚动容器填满父高不得解除 ABOVE",
+                host.getId(), aboveRule(content));
+        assertEquals("不得改写原始底部 padding",
+                originalBottomPadding, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮保持 ABOVE=host",
+                    host.getId(), aboveRule(content));
+            assertEquals(originalBottomPadding,
+                    scroll.getPaddingBottom());
+            assertTrue(scroll.getClipToPadding());
+            assertEquals("第 " + round + " 轮不得反复写约束",
+                    writes, content.layoutParamWrites);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3NestedWrapFrameLayoutScrollViewDoesNotOscillate() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int topMargin = 100;
+        int originalBottomPadding = 96;
+        int childContentHeight = 1528;
+        FrameLayout outer = new FrameLayout(activity);
+        FrameLayout.LayoutParams outerLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP);
+        outerLp.topMargin = topMargin;
+        TrackingScrollView scroll = new TrackingScrollView(activity);
+        scroll.setClipToPadding(true);
+        scroll.setFillViewport(true);
+        scroll.setPadding(scroll.getPaddingLeft(), scroll.getPaddingTop(),
+                scroll.getPaddingRight(), originalBottomPadding);
+        addTallScrollContent(scroll, childContentHeight);
+        outer.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(outer, outerLp);
+        layoutRoot(root);
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        ViewGroup tallContent = (ViewGroup) scroll.getChildAt(0);
+        assertEquals("嵌套真实滚动子内容实测高度应为 1528",
+                childContentHeight, tallContent.getHeight());
+        assertEquals("嵌套 ScrollView 占位态应填满可用高度 1592",
+                1592, scroll.getHeight());
+        assertEquals("外层 FrameLayout 占位态高度应为 1592",
+                1592, outer.getHeight());
+        scroll.scrollTo(0, 33);
+        assertEquals("扣除底部 padding 后嵌套 ScrollView 应可实际滚动 32px",
+                32, scroll.getScrollY());
+        scroll.scrollTo(0, 0);
+        assertEquals(0, scroll.getScrollY());
+        assertEquals("普通 FrameLayout 包装内 ScrollView 不得仅凭满高解除 ABOVE",
+                host.getId(), aboveRule(content));
+        assertEquals("原底部 padding 不应丢失",
+                originalBottomPadding, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮保持 ABOVE=host",
+                    host.getId(), aboveRule(content));
+            assertEquals(originalBottomPadding,
+                    scroll.getPaddingBottom());
+            assertTrue(scroll.getClipToPadding());
+            assertEquals("第 " + round + " 轮不得反复写约束",
+                    writes, content.layoutParamWrites);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3FoldedHeaderPageUsesParentGrowthAndStaysStable() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int rootHeight = root.getHeight();
+        int collapsedHeader = Math.max(1, rootHeight * 204 / 1920);
+        FrameLayout coordinator = new FrameLayout(activity);
+        View appbar = new View(activity);
+        coordinator.addView(appbar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, collapsedHeader,
+                android.view.Gravity.TOP));
+        FrameLayout viewPager = new FrameLayout(activity);
+        FrameLayout.LayoutParams vpLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.Gravity.TOP);
+        vpLp.topMargin = collapsedHeader;
+        coordinator.addView(viewPager, vpLp);
+        FrameLayout fragmentRoot = new FrameLayout(activity);
+        viewPager.addView(fragmentRoot, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout multiStatus = new FrameLayout(activity);
+        fragmentRoot.addView(multiStatus, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        RefreshLikeWrapper smartRefresh = new RefreshLikeWrapper(activity);
+        multiStatus.addView(smartRefresh, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        MeConsecutiveLayout viewport = new MeConsecutiveLayout(activity);
+        viewport.setClipToPadding(true);
+        for (int i = 0; i < 40; i++) {
+            viewport.addView(new View(activity), new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 100));
+        }
+        smartRefresh.addView(viewport, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(coordinator, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("折叠态联动滚动容器需可纵向滚动",
+                viewport.canScrollVertically(1));
+        assertEquals("折叠态页底应为当前页可用高度，不应人为裁剪",
+                 multiStatus.getHeight(), smartRefresh.getHeight());
+        assertEquals("折叠态占位页底应贴合内容底",
+                content.getHeight(),
+                topInRoot(viewport, root) + viewport.getHeight());
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals("折叠态页面解除 ABOVE", 0, aboveRule(content));
+        assertEquals("折叠态 inset 应落到联动滚动容器",
+                inset, viewport.getPaddingBottom());
+        assertFalse(viewport.getClipToPadding());
+        assertEquals("wrap_content 单子项包装不应被写 inset",
+                0, smartRefresh.getPaddingBottom());
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 3; round++) {
+            layoutOnce(fixture);
+            assertEquals(0, aboveRule(content));
+            assertEquals(inset, viewport.getPaddingBottom());
+            assertEquals(writes, content.layoutParamWrites);
+        }
+
+        View staticPage = new View(activity);
+        content.removeView(coordinator);
+        content.addView(staticPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertEquals("折叠态切走应恢复 ABOVE=host",
+                host.getId(), aboveRule(content));
+        assertEquals(0, viewport.getPaddingBottom());
+        assertTrue(viewport.getClipToPadding());
+
+        content.removeView(staticPage);
+        content.addView(coordinator, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertEquals("折叠态切回应重新解除 ABOVE", 0, aboveRule(content));
+        assertEquals("折叠态切回不得叠加 inset",
+                inset, viewport.getPaddingBottom());
+        assertFalse(viewport.getClipToPadding());
+        int readdWrites = content.layoutParamWrites;
+        for (int round = 0; round < 3; round++) {
+            layoutOnce(fixture);
+            assertEquals(0, aboveRule(content));
+            assertEquals(inset, viewport.getPaddingBottom());
+            assertEquals(readdWrites, content.layoutParamWrites);
+        }
+
+        int maxScroll = viewport.getScrollRange();
+        assertTrue(maxScroll > 0);
+        viewport.scrollTo(0, maxScroll);
+        View lastItem = viewport.getChildAt(viewport.getChildCount() - 1);
+        int lastBottom = topInRoot(lastItem, root) + lastItem.getHeight();
+        int capsuleTop = host.getTop() + bar.getTop();
+        assertEquals("折叠态滚到底末项应停在胶囊上沿",
+                (double) capsuleTop, (double) lastBottom, 1.0);
+    }
+
     // ==================== 夹具与工具 ====================
 
     private static final class Fixture {
@@ -1617,6 +2289,63 @@ public class Os3ContentLayoutTest {
 
         boolean actionSeen(int action) {
             return actions.contains(action);
+        }
+    }
+
+    private static final class RefreshLikeWrapper extends FrameLayout {
+        RefreshLikeWrapper(Context context) {
+            super(context);
+        }
+
+        public boolean onStartNestedScroll(View child, View target, int axes) {
+            return false;
+        }
+
+        public void onNestedPreScroll(View target, int dx, int dy, int[] consumed) {
+        }
+    }
+
+    private static final class OuterScrollWrapper extends FrameLayout {
+        OuterScrollWrapper(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean canScrollVertically(int direction) {
+            return direction != 0;
+        }
+    }
+
+    /**
+     * 模拟我的页 HBConsecutiveScrollerLayout：非标准滚动类，仅实现纵向滚动能力，
+     * 并像 ConsecutiveScrollerLayout 一样把 paddingBottom 计入可滚动范围。
+     */
+    private static final class MeConsecutiveLayout extends LinearLayout {
+        MeConsecutiveLayout(Context context) {
+            super(context);
+            setOrientation(VERTICAL);
+        }
+
+        int getScrollRange() {
+            int contentHeight = getPaddingTop() + getPaddingBottom();
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                if (child.getVisibility() == View.VISIBLE) {
+                    contentHeight += child.getHeight();
+                }
+            }
+            return Math.max(0, contentHeight - getHeight());
+        }
+
+        @Override
+        public boolean canScrollVertically(int direction) {
+            if (direction > 0) {
+                return getScrollY() < getScrollRange();
+            }
+            if (direction < 0) {
+                return getScrollY() > 0;
+            }
+            return false;
         }
     }
 

@@ -3082,6 +3082,14 @@ object LiquidGlassInstaller {
                 insets.clear()
             }
         }
+        if (selected.size > 1) {
+            for (i in selected.size - 1 downTo 0) {
+                if (os3IsDescendantOfAny(selected[i], selected)) {
+                    selected.removeAt(i)
+                    insets.removeAt(i)
+                }
+            }
+        }
         val targetSet = HashSet<View>(selected)
         for (v in ArrayList<View>(contentSnap.insetStates.keys)) {
             if (!targetSet.contains(v)) {
@@ -3127,12 +3135,23 @@ object LiquidGlassInstaller {
         stack.add(content)
         while (stack.isNotEmpty()) {
             val v = stack.removeLast()
-            if (v !== content && isOs3VerticalScrollableContent(v)) {
-                if (isOs3VisibleMainViewport(v, content)) {
-                    targets.add(v)
+            if (v !== content) {
+                val known = isOs3KnownVerticalScrollableContent(v)
+                val custom = !known && isOs3FallbackVerticalScrollableContent(v)
+                if (known || custom) {
+                    val useCandidate = known
+                            || os3IsViewportClippedBelowHeader(v, content)
+                            || !os3CustomHasSingleDirectScrollChild(v)
+                    if (useCandidate && isOs3VisibleMainViewport(v, content)) {
+                        targets.add(v)
+                    }
+                    if (!custom) {
+                        // 纵向滚动容器：不再深入其内部列表项，避免误改嵌套滚动容器。
+                        continue
+                    }
+                    // 自定义滚动容器：继续向下查找内部标准滚动容器作为后备，
+                    // 由最终展开覆盖条件决定使用外层容器还是内部视口。
                 }
-                // 纵向滚动容器：不再深入其内部列表项，避免误改嵌套滚动容器。
-                continue
             }
             if (v is ViewGroup) {
                 for (i in v.getChildCount() - 1 downTo 0) {
@@ -3155,7 +3174,12 @@ object LiquidGlassInstaller {
         }
         val visibleWidth = rect[2] - rect[0]
         val visibleHeight = rect[3] - rect[1]
-        if (visibleWidth + 1f < width || visibleHeight + 1f < height) {
+        if (visibleWidth + 1f < width) {
+            return false
+        }
+        if (visibleHeight + 1f < height
+            && !os3IsViewportClippedBelowHeader(view, content)
+        ) {
             return false
         }
         // 稳定区域取 content 父容器（root）的可用区域，不随 ABOVE 导致的 content 高度变化。
@@ -3182,6 +3206,58 @@ object LiquidGlassInstaller {
         return (root.getHeight() - root.getPaddingBottom()).toFloat()
                 - content.getTop() - content.getTranslationY()
                 - content.getPaddingBottom()
+    }
+
+    /**
+     * 候选滚动视口位于可见头部下方、底部被父容器裁剪时（如 CoordinatorLayout/
+     * AppBarLayout 的可滚动内容页），露出的部分就是实际主视口；要求裁剪祖先内
+     * 确实存在位于路径子视图上方的可见头部，避免放行普通的局部/隐藏列表。
+     */
+    private fun os3IsViewportClippedBelowHeader(view: View, content: ViewGroup): Boolean =
+        os3FindHeaderClipParent(view, content) != null
+
+    private fun os3FindHeaderClipParent(view: View, content: ViewGroup): ViewGroup? {
+        var child: View = view
+        var parent: ViewGroup? = child.getParent() as? ViewGroup
+        while (parent != null) {
+            val currentParent = parent
+            if (currentParent === content) {
+                break
+            }
+            val parentHeight = currentParent.getHeight()
+            val childTop = child.getTop().toFloat() + child.getTranslationY()
+            val childBottom = child.getBottom().toFloat() + child.getTranslationY()
+            if (childBottom > parentHeight + 1f && childTop >= -1f
+                && childTop < parentHeight - 1f
+            ) {
+                val childLeft = child.getLeft().toFloat() + child.getTranslationX()
+                val childRight = child.getRight().toFloat() + child.getTranslationX()
+                for (i in 0 until currentParent.getChildCount()) {
+                    val sibling = currentParent.getChildAt(i) ?: continue
+                    if (sibling === child || sibling.getVisibility() != View.VISIBLE
+                        || sibling.getAlpha() <= 0f
+                    ) {
+                        continue
+                    }
+                    val sibTop = sibling.getTop().toFloat() + sibling.getTranslationY()
+                    val sibBottom = sibling.getBottom().toFloat() + sibling.getTranslationY()
+                    val sibLeft = sibling.getLeft().toFloat() + sibling.getTranslationX()
+                    val sibRight = sibling.getRight().toFloat() + sibling.getTranslationX()
+                    if (sibLeft >= sibRight || sibTop >= sibBottom
+                        || sibBottom <= 0f || sibBottom > childTop + 1f
+                        || sibRight <= childLeft || sibLeft >= childRight
+                    ) {
+                        continue
+                    }
+                    if (sibBottom >= childTop - 1f && sibTop < childTop) {
+                        return currentParent
+                    }
+                }
+            }
+            child = currentParent
+            parent = currentParent.getParent() as? ViewGroup
+        }
+        return null
     }
 
     private fun isOs3StretchableViewport(view: View): Boolean {
@@ -3323,6 +3399,44 @@ object LiquidGlassInstaller {
         if (totalDelta <= 0f) {
             return rect
         }
+        val clipParent = os3FindHeaderClipParent(view, content)
+        if (clipParent != null) {
+            var expandedBottom = maxOf(rect[3], minOf(stableBottom,
+                rect[3] + totalDelta))
+            val clipRect = os3VisibleRectInContent(clipParent, content)
+            if (clipRect != null) {
+                val clipExpandedBottom = os3ExpandedRectInContent(
+                    clipParent, content, clipRect, stableBottom)[3]
+                expandedBottom = minOf(expandedBottom,
+                    maxOf(clipRect[3], clipExpandedBottom))
+            }
+            // 窗口自身（含固定高度子项）在解除占位后的实际可达底边也必须限制预测，
+            // 避免固定高列表因祖先能增高而被误判为覆盖胶囊。
+            val actualRect = os3UnclippedRectInContent(view, content)
+            if (actualRect != null) {
+                val ownExpandedBottom = os3ExpandedByPath(
+                    view, content, actualRect, stableBottom)[3]
+                expandedBottom = minOf(expandedBottom,
+                    maxOf(actualRect[3], ownExpandedBottom))
+            }
+            return floatArrayOf(rect[0], rect[1], rect[2],
+                maxOf(rect[3], expandedBottom))
+        }
+        return os3ExpandedByPath(view, content, rect, stableBottom)
+    }
+
+    private fun os3ExpandedByPath(
+        view: View,
+        content: ViewGroup,
+        rect: FloatArray,
+        stableBottom: Float
+    ): FloatArray {
+        val currentBottom = maxOf(0, content.getHeight()
+                - content.getPaddingBottom()).toFloat()
+        val totalDelta = stableBottom - currentBottom
+        if (totalDelta <= 0f) {
+            return rect
+        }
         val path = ArrayList<View>()
         var current: View? = view
         while (current != null && current !== content) {
@@ -3349,7 +3463,10 @@ object LiquidGlassInstaller {
                 heightDelta = linear[0]
                 bottomLocalShift = linear[1]
             } else if (parent is FrameLayout) {
-                if (lp.height == ViewGroup.LayoutParams.MATCH_PARENT) {
+                if (lp.height == ViewGroup.LayoutParams.MATCH_PARENT
+                    || (lp.height == ViewGroup.LayoutParams.WRAP_CONTENT
+                            && os3FrameChildFillsParentHeight(child, parent))
+                ) {
                     heightDelta = delta
                     bottomLocalShift = delta
                 } else {
@@ -3392,6 +3509,105 @@ object LiquidGlassInstaller {
             rect[2], rect[3] + viewBottomShift)
     }
 
+    /**
+     * 仅对具备明确伸展依据的页面级联动/刷新包装（如 SmartRefreshLayout(wrap)
+     * → 直接子项 MATCH_PARENT 填满它）建立“随父增长”预测；普通 WRAP_CONTENT
+     * 滚动容器（如 ScrollView）以及普通基础布局包装（如 FrameLayout）按自身
+     * 测量结果处理，不能仅凭当前满高或 MATCH_PARENT 子项被推定随父增长。
+     */
+    private fun os3FrameChildFillsParentHeight(
+        child: View,
+        parent: FrameLayout
+    ): Boolean {
+        if (child !is ViewGroup || isOs3VerticalScrollableContent(child)
+            || !os3IsNestedScrollWrapper(child)
+        ) {
+            return false
+        }
+        try {
+            if (child.canScrollHorizontally(1) || child.canScrollHorizontally(-1)) {
+                return false
+            }
+        } catch (ignored: Throwable) {
+        }
+        val childHeight = child.getHeight()
+        val available = parent.getHeight() - parent.getPaddingTop()
+                - parent.getPaddingBottom()
+        if (childHeight <= 0 || available <= 0) {
+            return false
+        }
+        val margins = child.getLayoutParams() as? ViewGroup.MarginLayoutParams
+        val verticalMargins = (margins?.topMargin ?: 0)
+                + (margins?.bottomMargin ?: 0)
+        if (childHeight + verticalMargins < available - 1) {
+            return false
+        }
+        var hasMatchParentFillChild = false
+        val wrapperAvailable = child.getHeight()
+                - child.getPaddingTop() - child.getPaddingBottom()
+        if (wrapperAvailable <= 0) {
+            return false
+        }
+        for (i in 0 until child.getChildCount()) {
+            val direct = child.getChildAt(i) ?: continue
+            if (direct.getVisibility() == View.GONE) {
+                continue
+            }
+            val directLp = direct.getLayoutParams() ?: continue
+            if (directLp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+                continue
+            }
+            val directMargins = directLp as? ViewGroup.MarginLayoutParams
+            val directVerticalMargins = (directMargins?.topMargin ?: 0)
+                    + (directMargins?.bottomMargin ?: 0)
+            if (direct.getHeight() + directVerticalMargins
+                >= wrapperAvailable - 1
+            ) {
+                hasMatchParentFillChild = true
+                break
+            }
+        }
+        return hasMatchParentFillChild
+    }
+
+    /**
+     * 判断包装是否自身声明了嵌套滚动父/子回调（SmartRefreshLayout 等联动/
+     * 刷新包装会覆写 onStartNestedScroll/onNestedPreScroll/onNestedScroll 等），
+     * 普通 FrameLayout 等基础布局容器不会声明这些回调。
+     */
+    private fun os3IsNestedScrollWrapper(view: View): Boolean {
+        val type = view.javaClass
+        val cached = sOs3NestedScrollWrapperCache[type]
+        if (cached != null) {
+            return cached
+        }
+        val callbackNames = HashSet<String>()
+        var cls: Class<*>? = type
+        var result = false
+        while (cls != null && cls != ViewGroup::class.java && cls != View::class.java) {
+            val methods = try {
+                cls.declaredMethods
+            } catch (ignored: Throwable) {
+                emptyArray<Method>()
+            }
+            for (method in methods) {
+                when (method.name) {
+                    "onStartNestedScroll", "onNestedScrollAccepted",
+                    "onNestedPreScroll", "onNestedScroll",
+                    "onStopNestedScroll", "onNestedFling",
+                    "onNestedPreFling" -> callbackNames.add(method.name)
+                }
+            }
+            if (callbackNames.size >= 2) {
+                result = true
+                break
+            }
+            cls = cls.superclass
+        }
+        sOs3NestedScrollWrapperCache[type] = result
+        return result
+    }
+
     private fun hasOs3BlockingFixedInteraction(
         content: ViewGroup,
         capsuleRect: FloatArray,
@@ -3402,7 +3618,12 @@ object LiquidGlassInstaller {
         stack.add(content)
         while (stack.isNotEmpty()) {
             val v = stack.removeLast()
-            if (v !== content && isOs3VerticalScrollableContent(v)) {
+            // 选中的目标或标准纵向滚动容器整体跳过；未选中的自定义包装继续向下，
+            // 检查其内部滚动容器之外的固定可点兄弟视图。
+            if (v !== content
+                && (candidates.contains(v)
+                        || isOs3KnownVerticalScrollableContent(v))
+            ) {
                 continue
             }
             if (v !== content && (v.isClickable || v.isLongClickable)
@@ -3445,6 +3666,17 @@ object LiquidGlassInstaller {
     private fun os3VisibleRectInContent(
         view: View,
         content: ViewGroup
+    ): FloatArray? = os3RectInContent(view, content, true)
+
+    private fun os3UnclippedRectInContent(
+        view: View,
+        content: ViewGroup
+    ): FloatArray? = os3RectInContent(view, content, false)
+
+    private fun os3RectInContent(
+        view: View,
+        content: ViewGroup,
+        clipToParents: Boolean
     ): FloatArray? {
         var current: View? = view
         while (current != null && current !== content) {
@@ -3478,18 +3710,20 @@ object LiquidGlassInstaller {
             right -= parent.getScrollX()
             top -= parent.getScrollY()
             bottom -= parent.getScrollY()
-            val clipLeft = if (parent === content) parent.getPaddingLeft().toFloat() else 0f
-            val clipTop = if (parent === content) parent.getPaddingTop().toFloat() else 0f
-            val clipRight = parent.getWidth().toFloat() -
-                    (if (parent === content) parent.getPaddingRight().toFloat() else 0f)
-            val clipBottom = parent.getHeight().toFloat() -
-                    (if (parent === content) parent.getPaddingBottom().toFloat() else 0f)
-            left = maxOf(left, clipLeft)
-            top = maxOf(top, clipTop)
-            right = minOf(right, clipRight)
-            bottom = minOf(bottom, clipBottom)
-            if (left >= right || top >= bottom) {
-                return null
+            if (clipToParents) {
+                val clipLeft = if (parent === content) parent.getPaddingLeft().toFloat() else 0f
+                val clipTop = if (parent === content) parent.getPaddingTop().toFloat() else 0f
+                val clipRight = parent.getWidth().toFloat() -
+                        (if (parent === content) parent.getPaddingRight().toFloat() else 0f)
+                val clipBottom = parent.getHeight().toFloat() -
+                        (if (parent === content) parent.getPaddingBottom().toFloat() else 0f)
+                left = maxOf(left, clipLeft)
+                top = maxOf(top, clipTop)
+                right = minOf(right, clipRight)
+                bottom = minOf(bottom, clipBottom)
+                if (left >= right || top >= bottom) {
+                    return null
+                }
             }
             if (parent === content) {
                 break
@@ -3625,7 +3859,7 @@ object LiquidGlassInstaller {
         return ok
     }
 
-    private fun isOs3VerticalScrollableContent(view: View): Boolean {
+    private fun isOs3KnownVerticalScrollableContent(view: View): Boolean {
         var recycler = false
         var cls: Class<*>? = view.javaClass
         while (cls != null && cls != View::class.java && cls != ViewGroup::class.java) {
@@ -3640,6 +3874,66 @@ object LiquidGlassInstaller {
             cls = cls.superclass
         }
         return recycler && isVerticalRecyclerView(view)
+    }
+
+    private fun isOs3VerticalScrollableContent(view: View): Boolean =
+        isOs3KnownVerticalScrollableContent(view)
+                || isOs3FallbackVerticalScrollableContent(view)
+
+    // 兼容未继承标准滚动类的自定义纵向滚动容器（如 ConsecutiveScrollerLayout），
+    // 以实际的纵向滚动能力为准，避免漏掉整页多段滚动的容器。
+    private fun isOs3FallbackVerticalScrollableContent(view: View): Boolean {
+        if (view !is ViewGroup) {
+            return false
+        }
+        try {
+            return view.canScrollVertically(1) || view.canScrollVertically(-1)
+        } catch (ignored: Throwable) {
+            return false
+        }
+    }
+
+    /**
+     * 自定义滚动容器只有一个直接滚动子项时，真正的主视口是该子项；
+     * 外层仅在自身直接滚动（0 个）或协调多个滚动子项（>=2 个）时才作为目标，
+     * 避免把单列表页面的外层包装误当主滚动容器。
+     */
+    private fun os3CustomHasSingleDirectScrollChild(view: View): Boolean {
+        if (view !is ViewGroup) {
+            return false
+        }
+        var count = 0
+        for (i in 0 until view.getChildCount()) {
+            val child = view.getChildAt(i) ?: continue
+            if (child.getVisibility() == View.GONE) {
+                continue
+            }
+            if (isOs3KnownVerticalScrollableContent(child)
+                || isOs3FallbackVerticalScrollableContent(child)
+            ) {
+                count++
+                if (count > 1) {
+                    return false
+                }
+            }
+        }
+        return count == 1
+    }
+
+    private fun os3IsDescendantOfAny(view: View, others: List<View>): Boolean {
+        for (other in others) {
+            if (other === view) {
+                continue
+            }
+            var parent = view.getParent() as? View
+            while (parent != null) {
+                if (parent === other) {
+                    return true
+                }
+                parent = parent.getParent() as? View
+            }
+        }
+        return false
     }
 
     private fun isVerticalRecyclerView(view: View): Boolean {
@@ -5104,6 +5398,9 @@ object LiquidGlassInstaller {
         java.util.concurrent.ConcurrentHashMap()
 
     private val sOs3RecyclerCanScrollMethod: MutableMap<Class<*>, Any> =
+        java.util.concurrent.ConcurrentHashMap()
+
+    private val sOs3NestedScrollWrapperCache: MutableMap<Class<*>, Boolean> =
         java.util.concurrent.ConcurrentHashMap()
 
     private val sOs3MethodMissing = Any()
