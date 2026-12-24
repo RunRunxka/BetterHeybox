@@ -1721,16 +1721,12 @@ public class Os3ContentLayoutTest {
     }
 
     private static void resetPrefs() {
-        try {
-            Object prefs = singleton(HeyboxPrefs.class);
-            setField(HeyboxPrefs.class, prefs, "sPrefs", null);
-            setField(HeyboxPrefs.class, prefs, "sContext", null);
-            setField(HeyboxPrefs.class, prefs, "diskStamp", -1L);
-            setField(HeyboxPrefs.class, prefs, "diskBooleans", null);
-            setField(HeyboxPrefs.class, prefs, "lastLocalWriteAt", 0L);
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError(e);
-        }
+        Object prefs = singleton(HeyboxPrefs.class);
+        setField(HeyboxPrefs.class, prefs, "sPrefs", null);
+        setField(HeyboxPrefs.class, prefs, "sContext", null);
+        setField(HeyboxPrefs.class, prefs, "diskStamp", -1L);
+        setField(HeyboxPrefs.class, prefs, "diskBooleans", null);
+        setField(HeyboxPrefs.class, prefs, "lastLocalWriteAt", 0L);
         Application app = RuntimeEnvironment.getApplication();
         app.getSharedPreferences(HeyboxPrefs.PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().clear().commit();
