@@ -912,6 +912,7 @@ public class Os3InstallerTest {
                 plusX, y);
         dispatchMotion(host, downTime, downTime + 32L, MotionEvent.ACTION_MOVE,
                 gameX, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(500L, TimeUnit.MILLISECONDS);
         assertIndicatorAtTab(bar, 2);
         assertEquals("拖动预览期间不应切页", ID_FIRST,
                 radio.getCheckedRadioButtonId());
@@ -941,7 +942,7 @@ public class Os3InstallerTest {
                 plusX, y);
         dispatchMotion(host, downTime, downTime + 32L, MotionEvent.ACTION_UP,
                 plusX, y);
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(800L, TimeUnit.MILLISECONDS);
         assertEquals("在发布槽松手应取消", ids[2], radio.getCheckedRadioButtonId());
         assertEquals(1, tabClicks[2].get());
         assertEquals(0, publishClicks.get());
@@ -955,10 +956,11 @@ public class Os3InstallerTest {
                 plusX, y);
         dispatchMotion(host, downTime, downTime + 32L, MotionEvent.ACTION_MOVE,
                 hotX, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(500L, TimeUnit.MILLISECONDS);
         assertIndicatorAtTab(bar, 1);
         dispatchMotion(host, downTime, downTime + 48L, MotionEvent.ACTION_CANCEL,
                 hotX, y);
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(1000L, TimeUnit.MILLISECONDS);
         assertEquals("ACTION_CANCEL 不应转发选择", ids[2], radio.getCheckedRadioButtonId());
         assertEquals(1, tabClicks[2].get());
         assertEquals(2, bar.getSelectedIndex());
@@ -1059,12 +1061,13 @@ public class Os3InstallerTest {
                     plusX, y);
             dispatchMotion(host, downTime, downTime + 32L, MotionEvent.ACTION_MOVE,
                     targetX, y);
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(500L, TimeUnit.MILLISECONDS);
             assertIndicatorAtTab(bar, 4);
             assertEquals(ID_FIRST, radio.getCheckedRadioButtonId());
             assertEquals(2, bar.getSelectedIndex());
             dispatchMotion(host, downTime, downTime + 48L, MotionEvent.ACTION_UP,
                     targetX, y);
-            Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(1000L, TimeUnit.MILLISECONDS);
             assertEquals(ids[3], radio.getCheckedRadioButtonId());
             assertEquals(4, bar.getSelectedIndex());
             assertSettledAtTab(bar, 4);
@@ -1252,10 +1255,11 @@ public class Os3InstallerTest {
                 firstX, y);
         dispatchMotion(host, downTime, downTime + 16L, MotionEvent.ACTION_MOVE,
                 secondX, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(500L, TimeUnit.MILLISECONDS);
         assertIndicatorAtTab(bar, 1);
         dispatchMotion(host, downTime, downTime + 32L, MotionEvent.ACTION_UP,
                 secondX, y);
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(1000L, TimeUnit.MILLISECONDS);
 
         assertEquals(1, clicks.get());
         assertEquals(ID_FIRST, radio.getCheckedRadioButtonId());
@@ -1643,6 +1647,10 @@ public class Os3InstallerTest {
         Field stretchField = Os3FloatingBar.class.getDeclaredField("mDragStretch");
         stretchField.setAccessible(true);
         assertEquals(0f, ((Float) stretchField.get(bar)).floatValue(), 0.0001f);
+        Field offsetField = Os3FloatingBar.class.getDeclaredField("mCapsuleOffsetPx");
+        offsetField.setAccessible(true);
+        assertEquals(0f, ((Float) offsetField.get(bar)).floatValue(), 0.0001f);
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
     }
 
     private static void dispatchLongPress(View host, float x, float y) {

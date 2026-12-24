@@ -588,6 +588,21 @@ public class Os3ContentLayoutTest {
         assertEquals(1, cornerTipLeftClicks[0]);
         assertEquals(1, cornerTipRightClicks[0]);
 
+        // 未接管手势时，宿主对透明圆角 DOWN/UP 使用同一命中规则，均不消费。
+        float hostCornerX = bar.getLeft() + 1f;
+        float hostCornerY = bar.getTop() + bar.getHeight() - 1f;
+        MotionEvent hostDown = MotionEvent.obtain(
+                SystemClock.uptimeMillis(), SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_DOWN, hostCornerX, hostCornerY, 0);
+        assertFalse("宿主透明圆角 DOWN 应放行", host.dispatchTouchEvent(hostDown));
+        hostDown.recycle();
+        MotionEvent hostUp = MotionEvent.obtain(
+                SystemClock.uptimeMillis(), SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_UP, hostCornerX, hostCornerY, 0);
+        assertFalse("宿主透明圆角 UP 应与 DOWN 一致放行",
+                host.dispatchTouchEvent(hostUp));
+        hostUp.recycle();
+
         // 胶囊本体内部仍正常响应选择。
         View secondTab = bar.tabViewAt(1);
         float tabX = host.getLeft() + bar.getLeft() + secondTab.getLeft()
@@ -602,6 +617,163 @@ public class Os3ContentLayoutTest {
         assertEquals(1, tipsClicks[0]);
         assertEquals(1, cornerTipLeftClicks[0]);
         assertEquals(1, cornerTipRightClicks[0]);
+    }
+
+    @Test
+    public void os3CapsuleOffsetSyncsPublishButtonAndResetsOnUninstall() throws Exception {
+        Fixture fixture = createFixture(false);
+        addMidTab(fixture);
+        installAndLayout(fixture);
+        RelativeLayout root = fixture.root;
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        RadioGroup radio = fixture.bar;
+        View center = (View) getInstallerField("sCenterRefStatic");
+        assertNotNull("偶数标签下发布键应可见", center);
+        assertEquals(View.VISIBLE, center.getVisibility());
+        float density = root.getResources().getDisplayMetrics().density;
+        float maxBand = 4f * density;
+        int checkedBefore = radio.getCheckedRadioButtonId();
+        int selectedBefore = bar.getSelectedIndex();
+
+        View tab0 = bar.tabViewAt(0);
+        float downX = host.getLeft() + bar.getLeft() + tab0.getLeft()
+                + tab0.getWidth() / 2f;
+        float downY = host.getTop() + bar.getTop() + tab0.getTop()
+                + tab0.getHeight() / 2f;
+        float moveX = downX + 60f * density;
+        long downTime = SystemClock.uptimeMillis();
+        dispatchMotion(root, downTime, downTime, MotionEvent.ACTION_DOWN, downX, downY);
+        dispatchMotion(root, downTime, downTime + 16L, MotionEvent.ACTION_MOVE,
+                moveX, downY);
+        float offset = bar.getTranslationX();
+        assertTrue("整栏牵引应产生可见偏移", offset > 0f);
+        assertTrue("整栏牵引不得超过 4dp", offset <= maxBand + 0.01f);
+        assertEquals("发布键应随胶囊同步位移",
+                offset, center.getTranslationX(), 0.01f);
+        float barCenter = host.getLeft() + bar.getLeft() + bar.getWidth() / 2f
+                + bar.getTranslationX();
+        float plusCenter = host.getLeft() + center.getLeft() + center.getWidth() / 2f
+                + center.getTranslationX();
+        assertEquals("发布键与胶囊保持相对几何居中", barCenter, plusCenter, 2f);
+        assertTrue("胶囊视觉左边界不越出宿主",
+                bar.getLeft() + bar.getTranslationX() >= 0f);
+        assertTrue("胶囊视觉右边界不越出宿主",
+                bar.getRight() + bar.getTranslationX() <= host.getWidth());
+
+        dispatchMotion(root, downTime, downTime + 32L, MotionEvent.ACTION_CANCEL,
+                moveX, downY);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(800L,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
+        assertEquals(0f, center.getTranslationX(), 0.0001f);
+        assertEquals(checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+
+        // 再次拖动产生非零偏移后切回经典模式：卸载与状态重置需清理位移与动画。
+        downTime = SystemClock.uptimeMillis();
+        dispatchMotion(root, downTime, downTime, MotionEvent.ACTION_DOWN, downX, downY);
+        dispatchMotion(root, downTime, downTime + 16L, MotionEvent.ACTION_MOVE,
+                moveX, downY);
+        assertTrue("第二次牵引应产生偏移", bar.getTranslationX() > 0f);
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(root);
+        assertNull("卸载后宿主应移除", host.getParent());
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
+        assertEquals(0f, center.getTranslationX(), 0.0001f);
+        assertEquals(0f, getOs3FloatField(bar, "mCapsuleOffsetPx"), 0.0001f);
+        assertNull("卸载后动画驱动应停止", getOs3Field(bar, "mIndicatorAnimator"));
+    }
+
+    @Test
+    public void os3VisiblePlusEdgeReleaseCancelsBothDirections() throws Exception {
+        Fixture fixture = createFixture(false);
+        addMidTab(fixture);
+        installAndLayout(fixture);
+        RelativeLayout root = fixture.root;
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        RadioGroup radio = fixture.bar;
+        View center = (View) getInstallerField("sCenterRefStatic");
+        assertNotNull("偶数标签下发布键应可见", center);
+        assertEquals(View.VISIBLE, center.getVisibility());
+        float density = root.getResources().getDisplayMetrics().density;
+        float maxBand = 4f * density;
+        int checkedBefore = radio.getCheckedRadioButtonId();
+        int selectedBefore = bar.getSelectedIndex();
+        View tab0 = bar.tabViewAt(0);
+        View tab1 = bar.tabViewAt(1);
+        float gapCenterX = host.getLeft() + center.getLeft() + center.getWidth() / 2f;
+
+        // 右拖：在可见发布槽右缘以内半个偏移量处松手，局部坐标仍在发布槽内。
+        float downX = host.getLeft() + bar.getLeft() + tab0.getLeft()
+                + tab0.getWidth() / 2f;
+        float downY = host.getTop() + bar.getTop() + tab0.getTop()
+                + tab0.getHeight() / 2f;
+        long downTime = SystemClock.uptimeMillis();
+        dispatchMotion(root, downTime, downTime, MotionEvent.ACTION_DOWN, downX, downY);
+        dispatchMotion(root, downTime, downTime + 16L, MotionEvent.ACTION_MOVE,
+                gapCenterX, downY);
+        float rightOffset = bar.getTranslationX();
+        assertTrue("右拖应产生正向胶囊偏移",
+                rightOffset > 0f && rightOffset <= maxBand + 0.01f);
+        float rightReleaseX = host.getLeft() + center.getRight() + rightOffset / 2f;
+        dispatchMotion(root, downTime, downTime + 32L, MotionEvent.ACTION_UP,
+                rightReleaseX, downY);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(1000L,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals("右拖在可见发布槽右缘内半偏移处松手应取消",
+                checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
+        assertNull(getOs3Field(bar, "mIndicatorAnimator"));
+
+        // 左拖：在可见发布槽左缘以内半个偏移量处松手，局部坐标仍在发布槽内。
+        downX = host.getLeft() + bar.getLeft() + tab1.getLeft()
+                + tab1.getWidth() / 2f;
+        downY = host.getTop() + bar.getTop() + tab1.getTop()
+                + tab1.getHeight() / 2f;
+        downTime = SystemClock.uptimeMillis();
+        dispatchMotion(root, downTime, downTime, MotionEvent.ACTION_DOWN, downX, downY);
+        dispatchMotion(root, downTime, downTime + 16L, MotionEvent.ACTION_MOVE,
+                gapCenterX, downY);
+        float leftOffset = bar.getTranslationX();
+        assertTrue("左拖应产生负向胶囊偏移",
+                leftOffset < 0f && leftOffset >= -maxBand - 0.01f);
+        float leftReleaseX = host.getLeft() + center.getLeft() + leftOffset / 2f;
+        dispatchMotion(root, downTime, downTime + 32L, MotionEvent.ACTION_UP,
+                leftReleaseX, downY);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(1000L,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals("左拖在可见发布槽左缘内半偏移处松手应取消",
+                checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
+        assertNull(getOs3Field(bar, "mIndicatorAnimator"));
+    }
+
+    private static void addMidTab(Fixture fixture) {
+        FrameLayout midTab = new FrameLayout(fixture.activity);
+        midTab.setId(FakeIdResourcesShadow.ID_MID_TAB);
+        float density = fixture.activity.getResources().getDisplayMetrics().density;
+        int size = Math.round(48f * density);
+        RelativeLayout.LayoutParams midLp = new RelativeLayout.LayoutParams(size, size);
+        midLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        fixture.root.addView(midTab, midLp);
+    }
+
+    private static Object getOs3Field(Os3FloatingBar bar, String name) throws Exception {
+        Field field = Os3FloatingBar.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(bar);
+    }
+
+    private static float getOs3FloatField(Os3FloatingBar bar, String name) throws Exception {
+        return ((Float) getOs3Field(bar, name)).floatValue();
     }
 
     @Test

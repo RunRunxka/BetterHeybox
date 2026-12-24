@@ -783,6 +783,7 @@ object LiquidGlassInstaller {
         sGlassCircleRef = null
         sContentViewRef = null
         sHostRef = null
+        sCenterRefStatic?.translationX = 0f
         sCenterRefStatic = null
         sMidTabRef = EMPTY_MID_REF
         sPlusHidden = false
@@ -1470,6 +1471,11 @@ object LiquidGlassInstaller {
                                 handleTabSelected(tabBar, index)
                             }
                         }
+                    // 整栏牵引时发布键随胶囊同步位移，保持相对几何居中。
+                    tabBar.onCapsuleOffsetChanged =
+                        Os3FloatingBar.OnCapsuleOffsetListener { offset ->
+                            sCenterRefStatic?.translationX = offset
+                        }
                 }
                 is LiquidGlassTabBar -> {
                     tabBar.onTabSelected = { index ->
@@ -1574,6 +1580,7 @@ object LiquidGlassInstaller {
 
             val center = FrameLayout(activity)
             center.setClickable(true)
+            center.setTranslationX(0f)
             center.addView(midTab, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -3207,8 +3214,11 @@ object LiquidGlassInstaller {
                 content.getLeft() - content.getTranslationX()
         val dy = host.getTop() + host.getTranslationY() -
                 content.getTop() - content.getTranslationY()
-        return floatArrayOf(dx + bar.getLeft(), dy + bar.getTop(),
-            dx + bar.getRight(), dy + bar.getBottom())
+        val barLeft = dx + bar.getLeft() + bar.getTranslationX()
+        val barTop = dy + bar.getTop() + bar.getTranslationY()
+        val barRight = dx + bar.getRight() + bar.getTranslationX()
+        val barBottom = dy + bar.getBottom() + bar.getTranslationY()
+        return floatArrayOf(barLeft, barTop, barRight, barBottom)
     }
 
     private class Os3LinearChildSpec(

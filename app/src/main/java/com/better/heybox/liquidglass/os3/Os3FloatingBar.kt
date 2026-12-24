@@ -1,5 +1,7 @@
 package com.better.heybox.liquidglass.os3
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
@@ -10,21 +12,21 @@ import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.Interpolator
+import android.view.animation.LinearInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -36,6 +38,10 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
 
     fun interface OnTabSelectedListener {
         fun onTabSelected(index: Int)
+    }
+
+    fun interface OnCapsuleOffsetListener {
+        fun onCapsuleOffsetChanged(offset: Float)
     }
 
     private class TabHolder(
@@ -52,31 +58,54 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     private var mIndicatorHeightPx = 0
     private var mIconSizePx = 0
     private var mLabelGapPx = 0
+    private var mRubberBandPx = 0f
 
     private val mHolders = ArrayList<TabHolder>()
     private val mBackground = GradientDrawable()
     private val mIndicatorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val mIndicatorRect = RectF()
 
+    private val mValueSpring = Os3Spring(
+        Os3Motion.POSITION_STIFFNESS,
+        Os3Motion.POSITION_DAMPING_RATIO,
+        Os3Motion.POSITION_VISIBILITY_THRESHOLD
+    )
+    private val mVelocitySpring = Os3Spring(
+        Os3Motion.VELOCITY_STIFFNESS,
+        Os3Motion.VELOCITY_DAMPING_RATIO,
+        Os3Motion.VELOCITY_VISIBILITY_THRESHOLD
+    )
+    private val mOffsetSpring = Os3Spring(
+        Os3Motion.OFFSET_STIFFNESS,
+        Os3Motion.OFFSET_DAMPING_RATIO,
+        Os3Motion.OFFSET_VISIBILITY_THRESHOLD_PX
+    )
+
     private var mColors = Os3FloatingColors.resolve(context)
     private var mSelected = 0
     private var mCenterGapVisible = false
     private var mSlots: Os3FloatingMetrics.Slots? = null
-    private var mSortedSlots: Os3FloatingMetrics.Slots? = null
-    private var mSortedTabIndices: IntArray? = null
     private var mIndicatorBoundsReady = false
     private var mInteractionState = InteractionState.IDLE
     private var mActivePointerId = MotionEvent.INVALID_POINTER_ID
     private var mDownX = 0f
     private var mDownY = 0f
+    private var mLastDragX = 0f
+    private var mPressFraction = 0f
     private var mTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
-    private var mVelocityTracker: VelocityTracker? = null
+    private var mTouchSequenceActive = false
+    private var mTargetValue = 0f
     private var mDragStretch = 0f
+    private var mCapsuleOffsetPx = 0f
     private var mIndicatorAnimator: ValueAnimator? = null
-    private var mAnimationGeneration = 0
-    private var mAnimationTargetIndex = -1
+    private var mTrackVelocity = true
+    private var mInDragRelease = false
+    private var mAnimationsEnabled = true
 
     var onTabSelectedListener: OnTabSelectedListener? = null
+
+    /** 整栏牵引偏移变化时同步兄弟发布键视图。 */
+    var onCapsuleOffsetChanged: OnCapsuleOffsetListener? = null
 
     init {
         updateMetrics()
@@ -95,6 +124,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         }
         mTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         mDensity = density
+        mRubberBandPx = Os3Motion.RUBBER_BAND_DP * density
         mSlots = null
         mIndicatorBoundsReady = false
         mBarHeightPx = (Os3FloatingMetrics.BAR_HEIGHT_DP * density).roundToInt()
@@ -152,27 +182,28 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         if (changed) {
             applyTabColors()
         }
-        if (mInteractionState == InteractionState.DRAGGING) {
+        // PRESSED/DRAGGING 期间保留手势自己的目标基准，宿主异步改选只更新 mSelected。
+        if (mInteractionState == InteractionState.PRESSED ||
+            mInteractionState == InteractionState.DRAGGING
+        ) {
             return
         }
         if (!mIndicatorBoundsReady || !isLaidOut) {
-            cancelIndicatorAnimator()
-            mDragStretch = 0f
-            setIndicatorForIndex(clamped)
+            snapIndicatorToIndex(clamped)
         } else {
-            animateIndicatorTo(clamped)
+            animateIndicatorTo(clamped, mInDragRelease)
         }
     }
 
     private fun resetGestureTracking() {
         mActivePointerId = MotionEvent.INVALID_POINTER_ID
         mInteractionState = InteractionState.IDLE
-        mVelocityTracker?.clear()
     }
 
     private fun cancelInteraction() {
         resetGestureTracking()
-        mDragStretch = 0f
+        mPressFraction = 0f
+        mLastDragX = 0f
     }
 
     private fun resetGeometryState() {
@@ -184,18 +215,13 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         }
         cancelIndicatorAnimator()
         mSlots = null
-        mSortedSlots = null
-        mSortedTabIndices = null
         mIndicatorBoundsReady = false
         mTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        resetMotion(false)
     }
 
     private fun cancelIndicatorAnimator() {
-        mAnimationGeneration++
-        mAnimationTargetIndex = -1
-        val animator = mIndicatorAnimator
-        mIndicatorAnimator = null
-        animator?.cancel()
+        stopTicker()
     }
 
     fun setTabs(items: List<TabItem>) {
@@ -204,8 +230,6 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         removeAllViews()
         mHolders.clear()
         mSlots = null
-        mSortedSlots = null
-        mSortedTabIndices = null
         mIndicatorBoundsReady = false
         items.forEachIndexed { index, item ->
             val holder = createTab(index, item)
@@ -214,6 +238,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         }
         mSelected = if (mHolders.isEmpty()) 0 else mSelected.coerceIn(0, mHolders.size - 1)
         applyTabColors()
+        resetMotion(false)
         requestLayout()
         invalidate()
     }
@@ -380,9 +405,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
                 bounds[0], paddingTop, bounds[1], paddingTop + innerHeight)
         }
         if (!mIndicatorBoundsReady || changed) {
-            cancelIndicatorAnimator()
-            mDragStretch = 0f
-            setIndicatorForIndex(mSelected)
+            snapIndicatorToIndex(mSelected)
         }
     }
 
@@ -408,11 +431,38 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN
-            && !isInRoundedCapsule(event.x, event.y)
-        ) {
-            resetGestureTracking()
-            return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (!isInRoundedCapsule(event.x, event.y)) {
+                    mTouchSequenceActive = false
+                    resetGestureTracking()
+                    return false
+                }
+                val handled = super.dispatchTouchEvent(event)
+                mTouchSequenceActive = handled
+                return handled
+            }
+            MotionEvent.ACTION_UP -> {
+                val active = mTouchSequenceActive
+                mTouchSequenceActive = false
+                if (!isInRoundedCapsule(event.x, event.y)) {
+                    if (!active) {
+                        return false
+                    }
+                    // 已接管手势在透明圆角外抬起：按 CANCEL 派发，既不触发子项点击也不提交。
+                    val cancel = MotionEvent.obtain(event)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    val handled = super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                    return handled
+                }
+                return super.dispatchTouchEvent(event)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                val handled = super.dispatchTouchEvent(event)
+                mTouchSequenceActive = false
+                return handled
+            }
         }
         return super.dispatchTouchEvent(event)
     }
@@ -425,13 +475,13 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
                 if (index >= 0) {
                     mActivePointerId = event.getPointerId(0)
                     mInteractionState = InteractionState.PRESSED
-                    mDownX = event.x
+                    mDownX = event.x + translationX
                     mDownY = event.y
-                    val tracker = mVelocityTracker ?: VelocityTracker.obtain().also {
-                        mVelocityTracker = it
-                    }
-                    tracker.clear()
-                    tracker.addMovement(event)
+                    mLastDragX = mDownX
+                    val slots = mSlots ?: slotsFor(width).also { mSlots = it }
+                    mPressFraction = Os3Motion.slotCoordAt(slots, event.x, isRtl()) - index
+                    // 按下有效标签立即向命中槽弹动，不等松手。
+                    retargetValueSpring(index.toFloat(), true, SystemClock.uptimeMillis())
                 }
             }
             MotionEvent.ACTION_MOVE -> {
@@ -478,9 +528,9 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
                             abortGestureAndSettle()
                             return true
                         }
-                        val x = event.getX(event.findPointerIndex(mActivePointerId))
-                        mVelocityTracker?.addMovement(event)
-                        updateDrag(x)
+                        val x = event.getX(event.findPointerIndex(mActivePointerId)) +
+                                translationX
+                        applyDrag(x, SystemClock.uptimeMillis())
                     }
                     InteractionState.PRESSED -> handlePressedMove(event)
                     InteractionState.ABANDONED, InteractionState.IDLE -> Unit
@@ -495,12 +545,9 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
                         resetGestureTracking()
                         return true
                     }
-                    val x = event.getX(event.findPointerIndex(mActivePointerId))
-                    val y = event.getY(event.findPointerIndex(mActivePointerId))
-                    mVelocityTracker?.addMovement(event)
-                    mVelocityTracker?.computeCurrentVelocity(1000)
-                    val velocityX = mVelocityTracker?.xVelocity ?: 0f
-                    finishDrag(x, y, velocityX)
+                    val pointerIndex = event.findPointerIndex(mActivePointerId)
+                    // 松手命中按当前局部坐标判定；仅位移累计使用稳定坐标。
+                    finishDrag(event.getX(pointerIndex), event.getY(pointerIndex))
                 } else if (mInteractionState != InteractionState.IDLE) {
                     resetGestureTracking()
                     settleIndicatorToSelected()
@@ -527,19 +574,19 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
             return true
         }
         val pointerIndex = event.findPointerIndex(mActivePointerId)
-        val dx = event.getX(pointerIndex) - mDownX
-        val dy = event.getY(pointerIndex) - mDownY
+        val x = event.getX(pointerIndex) + translationX
+        val y = event.getY(pointerIndex)
+        val dx = x - mDownX
+        val dy = y - mDownY
         if (abs(dx) > mTouchSlop && abs(dx) >= abs(dy) * HORIZONTAL_DRAG_RATIO) {
             mInteractionState = InteractionState.DRAGGING
-            cancelIndicatorAnimator()
-            mDragStretch = 0f
-            mVelocityTracker?.addMovement(event)
-            updateDrag(event.getX(pointerIndex))
+            mLastDragX = mDownX
+            applyDrag(x, SystemClock.uptimeMillis())
             return true
         }
         if (abs(dy) > mTouchSlop) {
             mInteractionState = InteractionState.ABANDONED
-            mVelocityTracker?.clear()
+            settleIndicatorToSelected()
             return true
         }
         return false
@@ -552,7 +599,20 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     }
 
     private fun settleIndicatorToSelected() {
-        animateIndicatorTo(mSelected)
+        val now = SystemClock.uptimeMillis()
+        releaseCapsuleOffset(now)
+        if (!mIndicatorBoundsReady || !isLaidOut) {
+            snapIndicatorToIndex(mSelected)
+            return
+        }
+        retargetValueSpring(mSelected.toFloat(), true, now)
+    }
+
+    private fun releaseCapsuleOffset(now: Long) {
+        mOffsetSpring.step(now)
+        if (mOffsetSpring.position != 0f || mOffsetSpring.velocity != 0f) {
+            mOffsetSpring.retarget(0f, now)
+        }
     }
 
     private fun tabIndexAt(x: Float): Int {
@@ -572,23 +632,6 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         }
         val slots = mSlots ?: slotsFor(width).also { mSlots = it }
         return slots.gapIndex >= 0 && x >= slots.gapLeftPx && x < slots.gapRightPx
-    }
-
-    private fun updateDrag(x: Float) {
-        val slots = mSlots ?: slotsFor(width).also { mSlots = it }
-        if (slots.tabBounds.isEmpty()) {
-            return
-        }
-        val positionChanged = setIndicatorForPosition(x, slots)
-        mVelocityTracker?.computeCurrentVelocity(1000)
-        val velocity = mVelocityTracker?.xVelocity ?: 0f
-        val stretch = (velocity / STRETCH_VELOCITY_PX_PER_SECOND)
-            .coerceIn(-MAX_DRAG_STRETCH, MAX_DRAG_STRETCH)
-        val stretchChanged = mDragStretch != stretch
-        mDragStretch = stretch
-        if (stretchChanged && !positionChanged) {
-            invalidate()
-        }
     }
 
     private fun releaseTabIndexAt(x: Float, y: Float): Int {
@@ -611,72 +654,115 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         return -1
     }
 
-    private fun finishDrag(x: Float, y: Float, velocityX: Float) {
-        resetGestureTracking()
-        mDragStretch = (velocityX / STRETCH_VELOCITY_PX_PER_SECOND)
-            .coerceIn(-MAX_DRAG_STRETCH, MAX_DRAG_STRETCH)
-        val target = releaseTabIndexAt(x, y)
-        if (target < 0 || target == mSelected) {
-            animateIndicatorTo(mSelected)
+    private fun applyDrag(x: Float, now: Long) {
+        val slots = mSlots ?: slotsFor(width).also { mSlots = it }
+        if (slots.tabBounds.isEmpty()) {
+            mLastDragX = x
+            updateMotion(now)
             return
         }
-        onTabSelectedListener?.onTabSelected(target)
-        // 宿主接受时 select() 已开始动画；拒绝、搜索或没有监听时从预览位置回弹。
-        animateIndicatorTo(mSelected)
-    }
-
-    private fun orderedTabIndices(slots: Os3FloatingMetrics.Slots): IntArray {
-        val cached = mSortedTabIndices
-        if (cached != null && mSortedSlots === slots) {
-            return cached
-        }
-        val ordered = slots.tabBounds.indices.sortedBy { index ->
-            (slots.tabBounds[index][0] + slots.tabBounds[index][1]) / 2f
-        }.toIntArray()
-        mSortedSlots = slots
-        mSortedTabIndices = ordered
-        return ordered
-    }
-
-    private fun setIndicatorForPosition(
-        x: Float,
-        slots: Os3FloatingMetrics.Slots
-    ): Boolean {
-        val ordered = orderedTabIndices(slots)
-        if (ordered.isEmpty()) {
-            return false
-        }
-        val first = slots.tabBounds[ordered.first()]
-        if (x <= (first[0] + first[1]) / 2f) {
-            return setIndicatorForIndex(ordered.first())
-        }
-        val last = slots.tabBounds[ordered.last()]
-        if (x >= (last[0] + last[1]) / 2f) {
-            return setIndicatorForIndex(ordered.last())
-        }
-        for (i in 0 until ordered.lastIndex) {
-            val from = slots.tabBounds[ordered[i]]
-            val to = slots.tabBounds[ordered[i + 1]]
-            val fromCenter = (from[0] + from[1]) / 2f
-            val toCenter = (to[0] + to[1]) / 2f
-            if (x <= toCenter) {
-                val fraction = ((x - fromCenter) / (toCenter - fromCenter)).coerceIn(0f, 1f)
-                return setIndicatorRect(
-                    from[0] + (to[0] - from[0]) * fraction,
-                    indicatorTop(),
-                    from[1] + (to[1] - from[1]) * fraction,
-                    indicatorBottom()
-                )
+        val animated = refreshAnimationsEnabled()
+        val previousX = mLastDragX
+        if (x >= 0f && x <= width && previousX >= 0f && previousX <= width) {
+            val rtl = isRtl()
+            val deltaCoord = Os3Motion.slotCoordAt(slots, x, rtl) -
+                    Os3Motion.slotCoordAt(slots, previousX, rtl)
+            if (deltaCoord != 0f) {
+                val lastIndex = (slots.tabBounds.size - 1).toFloat()
+                mTargetValue = (mTargetValue + deltaCoord).coerceIn(0f, lastIndex)
+                mTrackVelocity = true
+                if (animated) {
+                    mValueSpring.retarget(mTargetValue, now)
+                } else {
+                    mValueSpring.snapTo(mTargetValue, now)
+                }
+            }
+            val deltaPx = x - previousX
+            if (deltaPx != 0f && animated) {
+                mOffsetSpring.step(now)
+                mOffsetSpring.snapTo(mOffsetSpring.position + deltaPx, now)
             }
         }
-        return false
+        mLastDragX = x
+        updateMotion(now)
     }
 
-    private fun setIndicatorForIndex(index: Int): Boolean {
+    private fun finishDrag(x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        resetGestureTracking()
+        releaseCapsuleOffset(now)
+        if (releaseTabIndexAt(x, y) < 0) {
+            animateIndicatorTo(mSelected, true)
+            return
+        }
+        val snap = Os3Motion.snapIndex(mTargetValue, mHolders.size)
+        // 先向取整目标收束并承接当前位移与速度，再提交宿主。
+        retargetValueSpring(snap.toFloat(), true, now)
+        if (snap != mSelected) {
+            mInDragRelease = true
+            try {
+                onTabSelectedListener?.onTabSelected(snap)
+            } finally {
+                mInDragRelease = false
+            }
+        }
+        // 宿主接受时 mSelected 已是 snap；拒绝、搜索或没有监听时回弹到当前选中。
+        animateIndicatorTo(mSelected, true)
+    }
+
+    private fun snapIndicatorToIndex(index: Int) {
+        val now = SystemClock.uptimeMillis()
+        stopTicker()
+        mTargetValue = index.toFloat()
+        mValueSpring.snapTo(index.toFloat(), now)
+        mOffsetSpring.snapTo(0f, now)
+        mVelocitySpring.snapTo(0f, now)
+        mTrackVelocity = true
+        applyMotionSnapshot(true)
+        invalidate()
+    }
+
+    private fun resetMotion(updateIndicator: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        stopTicker()
+        mTargetValue = mSelected.toFloat()
+        mValueSpring.snapTo(mSelected.toFloat(), now)
+        mOffsetSpring.snapTo(0f, now)
+        mVelocitySpring.snapTo(0f, now)
+        mTrackVelocity = true
+        applyMotionSnapshot(updateIndicator)
+    }
+
+    private fun valueSpan(): Float =
+        max((mHolders.size - 1).coerceAtLeast(0).toFloat(), 1e-6f)
+
+    private fun applyIndicatorRectForValue(value: Float): Boolean {
         val slots = mSlots ?: slotsFor(width).also { mSlots = it }
-        val bounds = slots.tabBounds.getOrNull(index) ?: return false
+        val bounds = slots.tabBounds
+        if (bounds.isEmpty()) {
+            return false
+        }
+        val last = bounds.size - 1
+        val v = value.coerceIn(0f, last.toFloat())
+        val top = indicatorTop()
+        val bottom = indicatorBottom()
+        if (last == 0 || v >= last.toFloat()) {
+            val b = bounds[last]
+            return setIndicatorRect(b[0].toFloat(), top, b[1].toFloat(), bottom)
+        }
+        val from = v.toInt()
+        val fraction = v - from
+        val a = bounds[from]
+        if (fraction == 0f) {
+            return setIndicatorRect(a[0].toFloat(), top, a[1].toFloat(), bottom)
+        }
+        val b = bounds[from + 1]
         return setIndicatorRect(
-            bounds[0].toFloat(), indicatorTop(), bounds[1].toFloat(), indicatorBottom())
+            a[0] + (b[0] - a[0]) * fraction,
+            top,
+            a[1] + (b[1] - a[1]) * fraction,
+            bottom
+        )
     }
 
     private fun indicatorTop(): Float = paddingTop.toFloat()
@@ -704,75 +790,179 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         return true
     }
 
-    private fun animateIndicatorTo(index: Int) {
-        if (mIndicatorAnimator != null && mAnimationTargetIndex == index) {
-            // 同一目标的过渡仍在进行时继续，不打断；其余路径先取消旧动画。
-            return
-        }
-        cancelIndicatorAnimator()
+    private fun animateIndicatorTo(index: Int, trackVelocity: Boolean) {
+        val now = SystemClock.uptimeMillis()
         val slots = mSlots ?: slotsFor(width).also { mSlots = it }
-        val bounds = slots.tabBounds.getOrNull(index)
-        if (bounds == null || !mIndicatorBoundsReady) {
-            mDragStretch = 0f
-            if (bounds != null) {
-                setIndicatorForIndex(index)
+        if (index !in slots.tabBounds.indices || !mIndicatorBoundsReady) {
+            snapIndicatorToIndex(index)
+            return
+        }
+        retargetValueSpring(index.toFloat(), trackVelocity, now)
+    }
+
+    private fun retargetValueSpring(target: Float, trackVelocity: Boolean, now: Long) {
+        mTargetValue = target
+        if (!refreshAnimationsEnabled()) {
+            settleMotionImmediately(now)
+            return
+        }
+        if (trackVelocity) {
+            mTrackVelocity = true
+            mValueSpring.retarget(target, now)
+            val normalized = if (mValueSpring.isActive) {
+                mValueSpring.velocity / valueSpan()
             } else {
-                invalidate()
+                0f
             }
-            return
+            mVelocitySpring.snapTo(normalized, now)
+        } else {
+            if (mTrackVelocity) {
+                mValueSpring.step(now)
+                val normalized = if (mValueSpring.isActive) {
+                    mValueSpring.velocity / valueSpan()
+                } else {
+                    0f
+                }
+                mVelocitySpring.snapTo(normalized, now)
+            }
+            mTrackVelocity = false
+            mValueSpring.retarget(target, now)
+            if (mVelocitySpring.position != 0f || mVelocitySpring.velocity != 0f) {
+                mVelocitySpring.retarget(0f, now)
+            }
         }
-        val targetLeft = bounds[0].toFloat()
-        val targetRight = bounds[1].toFloat()
-        val targetTop = indicatorTop()
-        val targetBottom = indicatorBottom()
-        if (abs(mIndicatorRect.left - targetLeft) < 0.5f
-            && abs(mIndicatorRect.right - targetRight) < 0.5f
-            && mDragStretch == 0f
-        ) {
-            mIndicatorRect.set(targetLeft, targetTop, targetRight, targetBottom)
-            mDragStretch = 0f
-            invalidate()
-            return
-        }
-        val start = RectF(mIndicatorRect)
-        val startStretch = mDragStretch
-        val generation = mAnimationGeneration
-        mAnimationTargetIndex = index
-        val animator = ValueAnimator.ofFloat(0f, 1f)
-        animator.duration = INDICATOR_ANIMATION_MS
-        animator.interpolator = CriticallyDampedInterpolator()
-        animator.addUpdateListener { valueAnimator ->
-            val fraction = valueAnimator.animatedValue as Float
-            val stretch = startStretch * (1f - fraction)
-            val stretchChanged = mDragStretch != stretch
+        updateMotion(now)
+    }
+
+    private fun applyMotionSnapshot(updateIndicator: Boolean): Boolean {
+        val stretch = mVelocitySpring.position / Os3Motion.VELOCITY_STRETCH_DIVISOR
+        var changed = false
+        if (mDragStretch != stretch) {
             mDragStretch = stretch
-            val rectChanged = setIndicatorRect(
-                start.left + (targetLeft - start.left) * fraction,
-                start.top + (targetTop - start.top) * fraction,
-                start.right + (targetRight - start.right) * fraction,
-                start.bottom + (targetBottom - start.bottom) * fraction
-            )
-            if (stretchChanged && !rectChanged) {
-                invalidate()
+            changed = true
+        }
+        if (updateIndicator && applyIndicatorRectForValue(mValueSpring.position)) {
+            changed = true
+        }
+        val offset = Os3Motion.rubberBandOffsetPx(
+            mOffsetSpring.position, width.toFloat(), mRubberBandPx)
+        if (mCapsuleOffsetPx != offset || translationX != offset) {
+            mCapsuleOffsetPx = offset
+            translationX = offset
+            onCapsuleOffsetChanged?.onCapsuleOffsetChanged(offset)
+            changed = true
+        }
+        return changed
+    }
+
+    private fun hasActiveMotion(): Boolean =
+        mValueSpring.isActive || mOffsetSpring.isActive ||
+                (!mTrackVelocity && mVelocitySpring.isActive)
+
+    private fun refreshAnimationsEnabled(): Boolean {
+        mAnimationsEnabled = ValueAnimator.areAnimatorsEnabled() &&
+                isAnimatorDurationScaleEnabled()
+        return mAnimationsEnabled
+    }
+
+    private fun animationsEnabled(): Boolean =
+        mAnimationsEnabled && ValueAnimator.areAnimatorsEnabled()
+
+    private fun isAnimatorDurationScaleEnabled(): Boolean = try {
+        Settings.Global.getFloat(
+            context.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f
+        ) != 0f
+    } catch (ignored: RuntimeException) {
+        true
+    }
+
+    private fun settleMotionImmediately(now: Long) {
+        stopTicker()
+        mValueSpring.snapTo(mTargetValue, now)
+        mOffsetSpring.snapTo(0f, now)
+        mVelocitySpring.snapTo(0f, now)
+        mTrackVelocity = true
+        val changed = applyMotionSnapshot(true)
+        if (changed) {
+            invalidate()
+        }
+    }
+
+    private fun updateMotion(now: Long) {
+        if (!animationsEnabled()) {
+            settleMotionImmediately(now)
+            return
+        }
+        mValueSpring.step(now)
+        mOffsetSpring.step(now)
+        if (mTrackVelocity) {
+            val normalized = if (mValueSpring.isActive) {
+                mValueSpring.velocity / valueSpan()
+            } else {
+                0f
+            }
+            mVelocitySpring.snapTo(normalized, now)
+        } else {
+            mVelocitySpring.step(now)
+            if (!mVelocitySpring.isActive && mVelocitySpring.position != 0f) {
+                mVelocitySpring.snapTo(0f, now)
             }
         }
-        animator.addListener(object : android.animation.AnimatorListenerAdapter() {
-            override fun onAnimationEnd(animation: android.animation.Animator) {
-                if (generation == mAnimationGeneration) {
-                    val stretchChanged = mDragStretch != 0f
-                    mDragStretch = 0f
-                    val rectChanged = setIndicatorRect(
-                        targetLeft, targetTop, targetRight, targetBottom)
-                    mIndicatorAnimator = null
-                    mAnimationTargetIndex = -1
-                    if (stretchChanged && !rectChanged) {
-                        invalidate()
-                    }
+        val changed = applyMotionSnapshot(true)
+        if (hasActiveMotion()) {
+            ensureTicker()
+        } else {
+            stopTicker()
+        }
+        if (changed) {
+            invalidate()
+        }
+    }
+
+    private fun ensureTicker() {
+        if (mIndicatorAnimator != null) {
+            return
+        }
+        if (!refreshAnimationsEnabled()) {
+            settleMotionImmediately(SystemClock.uptimeMillis())
+            return
+        }
+        val animator = ValueAnimator.ofFloat(0f, 1f)
+        animator.duration = SPRING_DRIVER_MS
+        animator.interpolator = LinearInterpolator()
+        animator.addUpdateListener { onTickerFrame() }
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (mIndicatorAnimator !== animation) {
+                    return
+                }
+                mIndicatorAnimator = null
+                if (!hasActiveMotion()) {
+                    return
+                }
+                val now = SystemClock.uptimeMillis()
+                if (!animationsEnabled()) {
+                    settleMotionImmediately(now)
+                } else {
+                    // 10 秒驱动窗口结束但弹簧仍在运动：按统一时钟继续续帧。
+                    updateMotion(now)
                 }
             }
         })
         mIndicatorAnimator = animator
         animator.start()
+    }
+
+    private fun stopTicker() {
+        val animator = mIndicatorAnimator ?: return
+        mIndicatorAnimator = null
+        animator.cancel()
+    }
+
+    private fun onTickerFrame() {
+        updateMotion(SystemClock.uptimeMillis())
     }
 
     override fun dispatchDraw(canvas: Canvas) {
@@ -781,9 +971,12 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
             val save = canvas.save()
             val centerX = mIndicatorRect.centerX()
             val centerY = mIndicatorRect.centerY()
-            val velocityX = (mDragStretch * 0.75f).coerceIn(-0.2f, 0.2f)
-            val velocityY = (mDragStretch * 0.25f).coerceIn(-0.2f, 0.2f)
-            canvas.scale(1f / (1f - velocityX), 1f - velocityY, centerX, centerY)
+            canvas.scale(
+                Os3Motion.stretchScaleX(mDragStretch),
+                Os3Motion.stretchScaleY(mDragStretch),
+                centerX,
+                centerY
+            )
             val radius = min(mIndicatorRect.width(), mIndicatorRect.height()) / 2f
             canvas.drawRoundRect(mIndicatorRect, radius, radius, mIndicatorPaint)
             canvas.restoreToCount(save)
@@ -793,11 +986,9 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
 
     override fun onDetachedFromWindow() {
         cancelInteraction()
-        cancelIndicatorAnimator()
-        mVelocityTracker?.recycle()
-        mVelocityTracker = null
-        mDragStretch = 0f
-        setIndicatorForIndex(mSelected)
+        mTouchSequenceActive = false
+        mInDragRelease = false
+        snapIndicatorToIndex(mSelected)
         for (holder in mHolders) {
             holder.view.animate().cancel()
             holder.view.scaleX = 1f
@@ -806,23 +997,11 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         super.onDetachedFromWindow()
     }
 
-    private class CriticallyDampedInterpolator : Interpolator {
-        private val endValue = 1f - 9f * exp(-8f)
-
-        override fun getInterpolation(input: Float): Float {
-            val t = input.coerceIn(0f, 1f)
-            return ((1f - (1f + 8f * t) * exp(-8f * t)) / endValue)
-                .coerceIn(0f, 1f)
-        }
-    }
-
     private companion object {
         const val PRESSED_SCALE = 1.2f
         const val PRESS_DURATION_MS = 120L
         const val RELEASE_DURATION_MS = 180L
-        const val INDICATOR_ANIMATION_MS = 240L
         const val HORIZONTAL_DRAG_RATIO = 1.2f
-        const val STRETCH_VELOCITY_PX_PER_SECOND = 5000f
-        const val MAX_DRAG_STRETCH = 0.2f
+        const val SPRING_DRIVER_MS = 10_000L
     }
 }

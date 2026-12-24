@@ -51,6 +51,7 @@ internal class LiquidGlassHostLayout(
 
     private var mExternalRenderer: Boolean = false
     private var mOs3MultiTouchBlocked: Boolean = false
+    private var mOs3TouchActive: Boolean = false
     private var mOs3TipsView: View? = null
 
     private val mBackdropPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -111,10 +112,10 @@ internal class LiquidGlassHostLayout(
         if (bar.width <= 0 || bar.height <= 0) {
             return false
         }
-        val left = bar.left.toFloat()
-        val top = bar.top.toFloat()
-        val right = bar.right.toFloat()
-        val bottom = bar.bottom.toFloat()
+        val left = bar.left + bar.translationX
+        val top = bar.top + bar.translationY
+        val right = bar.right + bar.translationX
+        val bottom = bar.bottom + bar.translationY
         if (x < left || x >= right || y < top || y >= bottom) {
             return false
         }
@@ -195,14 +196,40 @@ internal class LiquidGlassHostLayout(
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-            val bar = os3FloatingBar()
-            // 仅胶囊本体（发布槽位于胶囊内）与提示热点接收触摸；其余透明区域放行给下层真实内容。
-            if (bar != null && !isInOs3Capsule(bar, ev.x, ev.y)
-                && !isInOs3Tips(ev.x, ev.y)
-            ) {
-                mOs3MultiTouchBlocked = false
-                return false
+        val bar = os3FloatingBar()
+        if (bar == null) {
+            return super.dispatchTouchEvent(ev)
+        }
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                // 仅胶囊本体（发布槽位于胶囊内）与提示热点接收触摸；其余透明区域放行给下层真实内容。
+                if (!isInOs3Capsule(bar, ev.x, ev.y)
+                    && !isInOs3Tips(ev.x, ev.y)
+                ) {
+                    mOs3MultiTouchBlocked = false
+                    mOs3TouchActive = false
+                    return false
+                }
+                val handled = super.dispatchTouchEvent(ev)
+                mOs3TouchActive = handled
+                return handled
+            }
+            MotionEvent.ACTION_UP -> {
+                // 未接管手势时，抬起与按下使用同一圆角命中规则，避免透明区域消费不一致。
+                if (!mOs3TouchActive
+                    && !isInOs3Capsule(bar, ev.x, ev.y)
+                    && !isInOs3Tips(ev.x, ev.y)
+                ) {
+                    return false
+                }
+                val handled = super.dispatchTouchEvent(ev)
+                mOs3TouchActive = false
+                return handled
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                val handled = super.dispatchTouchEvent(ev)
+                mOs3TouchActive = false
+                return handled
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -310,6 +337,7 @@ internal class LiquidGlassHostLayout(
 
     override fun onDetachedFromWindow() {
         mOs3MultiTouchBlocked = false
+        mOs3TouchActive = false
         detach()
         super.onDetachedFromWindow()
     }

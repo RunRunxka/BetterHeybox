@@ -17,6 +17,7 @@ import android.graphics.RectF;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.ContextThemeWrapper;
 import android.view.InputDevice;
@@ -37,6 +38,7 @@ import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -135,7 +137,7 @@ public class Os3FloatingBarTest {
     }
 
     @Test
-    public void selectionAnimationQuarterFrameKeepsInstanceAndSettlesAfterTap() throws Exception {
+    public void selectionSpringMidFrameKeepsInstanceAndSettlesAfterTap() throws Exception {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         Os3FloatingBar bar = attachBar(activity, 2, false);
         RectF start = indicatorRect(bar);
@@ -144,26 +146,25 @@ public class Os3FloatingBarTest {
         Object running = animator(bar);
         assertNotNull(running);
         assertTrue(running instanceof ValueAnimator);
-        ValueAnimator animation = (ValueAnimator) running;
-        animation.setCurrentFraction(0.25f);
-        float fraction = ((Float) animation.getAnimatedValue()).floatValue();
-        assertTrue(fraction > 0f && fraction < 1f);
+        idleFor(48L);
         RectF mid = indicatorRect(bar);
-        float expectedLeft = start.left + (target.getLeft() - start.left) * fraction;
-        float expectedRight = start.right + (target.getRight() - start.right) * fraction;
-        assertEquals(expectedLeft, mid.left, 0.75f);
-        assertEquals(expectedRight, mid.right, 0.75f);
-        assertTrue(mid.left > start.left && mid.left < target.getLeft());
-        assertSame(animation, animator(bar));
+        assertTrue("弹簧中间帧应在起点与目标之间",
+                mid.left > start.left && mid.left < target.getLeft());
+        assertTrue(mid.right > start.right && mid.right < target.getRight());
+        assertSame("同一目标继续运动不替换驱动动画", running, animator(bar));
 
         float x = centerX(target);
         float y = target.getTop() + target.getHeight() / 2f;
+        RectF beforeDown = indicatorRect(bar);
         long now = SystemClock.uptimeMillis();
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x, y);
-        assertSame("DOWN 应保留原动画实例", animation, animator(bar));
+        assertSame("DOWN 应保留原动画实例", running, animator(bar));
+        RectF afterDown = indicatorRect(bar);
+        assertEquals("再按下不应跳变位置", beforeDown.left, afterDown.left, 0.5f);
+        assertEquals(beforeDown.right, afterDown.right, 0.5f);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_UP, x, y);
-        assertSame("UP 应保留原动画实例", animation, animator(bar));
-        idleFor(400);
+        assertSame("UP 应保留原动画实例", running, animator(bar));
+        idleFor(600);
         assertEquals(1, bar.getSelectedIndex());
         assertSettledAtTab(bar, 1);
         detach(activity);
@@ -188,7 +189,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, centerX(tab2), y);
-        idleFor(400);
+        idleFor(800);
         assertEquals("正常 UP 只转发一次", 1, calls.get());
         assertEquals(2, last.get());
         assertEquals(2, bar.getSelectedIndex());
@@ -198,7 +199,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab2), y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab3), y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_CANCEL, centerX(tab3), y);
-        idleFor(400);
+        idleFor(800);
         assertEquals("CANCEL 不应转发", 1, calls.get());
         assertEquals(2, last.get());
         assertEquals(2, bar.getSelectedIndex());
@@ -223,7 +224,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP,
                 centerX(tab2), bar.getHeight() + 20f);
-        idleFor(400);
+        idleFor(1000);
         assertEquals("纵向离开底栏应取消", 0, calls.get());
         assertEquals(0, bar.getSelectedIndex());
         assertSettledAtTab(bar, 0);
@@ -232,7 +233,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, -10f, y);
-        idleFor(400);
+        idleFor(1000);
         assertEquals("横向离开底栏应取消", 0, calls.get());
         assertEquals(0, bar.getSelectedIndex());
         assertSettledAtTab(bar, 0);
@@ -242,7 +243,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, gapX, y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, gapX, y);
-        idleFor(400);
+        idleFor(1000);
         assertEquals("落在发布中槽应取消", 0, calls.get());
         assertEquals(0, bar.getSelectedIndex());
         assertSettledAtTab(bar, 0);
@@ -271,15 +272,12 @@ public class Os3FloatingBarTest {
             longClicks.set(0);
             long now = SystemClock.uptimeMillis();
             dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x, y);
-            int generationBefore = ((Integer) barField("mAnimationGeneration").get(bar))
-                    .intValue();
+            assertEquals("按下有效标签应先预览命中槽", 1f, targetValue(bar), 0.01f);
             boolean handled = withCoords
                     ? tab1.performLongClick(x, y) : tab1.performLongClick();
-            int generationAfter = ((Integer) barField("mAnimationGeneration").get(bar))
-                    .intValue();
             assertTrue(handled);
             assertEquals("长按只消费一次", 1, longClicks.get());
-            assertEquals("长按只收尾一次", generationBefore + 1, generationAfter);
+            assertEquals("长按收尾应回弹到当前选中", 0f, targetValue(bar), 0.01f);
             dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
             dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, centerX(tab2), y);
             idleFor(400);
@@ -322,13 +320,15 @@ public class Os3FloatingBarTest {
         long now = SystemClock.uptimeMillis();
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, startX, y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, previewX, y);
+        idleFor(48L);
+        assertTrue("拖动中应由动画速度产生形变", Math.abs(dragStretch(bar)) > 0f);
+        idleFor(400);
         assertIndicatorAtTab(bar, 2);
-        assertTrue("首个拦截 MOVE 应记录速度形变样本", Math.abs(dragStretch(bar)) > 0f);
         assertEquals(0, calls.get());
         assertEquals(0, bar.getSelectedIndex());
 
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_CANCEL, previewX, y);
-        idleFor(400);
+        idleFor(1000);
         assertEquals("取消不应向宿主转发", 0, calls.get());
         assertEquals(0, bar.getSelectedIndex());
         assertSettledAtTab(bar, 0);
@@ -338,7 +338,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, startX, y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, gapX, y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, gapX, y);
-        idleFor(400);
+        idleFor(1000);
         assertEquals("发布槽松手不应向宿主转发", 0, calls.get());
         assertEquals(0, bar.getSelectedIndex());
         assertSettledAtTab(bar, 0);
@@ -428,6 +428,7 @@ public class Os3FloatingBarTest {
         long now = SystemClock.uptimeMillis();
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x0, y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x2, y);
+        idleFor(400);
         assertIndicatorAtTab(bar, 2);
         dispatchPointers(bar, now, now + 32L,
                 MotionEvent.ACTION_POINTER_DOWN
@@ -437,7 +438,7 @@ public class Os3FloatingBarTest {
                 new int[]{0, 1}, new float[]{x0, x3}, new float[]{y, y});
         dispatchPointers(bar, now, now + 64L, MotionEvent.ACTION_UP,
                 new int[]{1}, new float[]{x3}, new float[]{y});
-        idleFor(400);
+        idleFor(1000);
 
         assertEquals(0, calls.get());
         assertEquals(0, bar.getSelectedIndex());
@@ -461,6 +462,7 @@ public class Os3FloatingBarTest {
         long now = SystemClock.uptimeMillis();
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x0, y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x2, y);
+        idleFor(400);
         assertIndicatorAtTab(bar, 2);
 
         int width = bar.getWidth() + Math.max(40, bar.getWidth() / 4);
@@ -664,10 +666,11 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x1, y);
         assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x2, y);
+        idleFor(400);
         assertIndicatorAtTab(bar, 2);
         assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_CANCEL, x2, y);
-        idleFor(400);
+        idleFor(600);
         assertSettledAtTab(bar, 0);
         assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
 
@@ -676,7 +679,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x1, y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x2, y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, x2, y);
-        idleFor(400);
+        idleFor(800);
         assertEquals(2, bar.getSelectedIndex());
         assertSettledAtTab(bar, 2);
         assertTabContentColors(bar, 2, 0xE6000000, 0x8C000000);
@@ -688,7 +691,7 @@ public class Os3FloatingBarTest {
         dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x2, y);
         dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x3, y);
         dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, x3, y);
-        idleFor(400);
+        idleFor(800);
         assertEquals(2, bar.getSelectedIndex());
         assertSettledAtTab(bar, 2);
         assertTabContentColors(bar, 2, 0xE6000000, 0x8C000000);
@@ -713,6 +716,675 @@ public class Os3FloatingBarTest {
                 colors.getIndicatorColor() & 0x00FFFFFF);
         assertEquals(Os3FloatingMetrics.selectedTint(colors.getActiveContentColor()),
                 colors.getIndicatorColor());
+    }
+
+    @Test
+    public void offCenterPressSpringsToHitSlotAndKeepsRelativePosition() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger last = new AtomicInteger(-1);
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            last.set(index);
+            bar.setSelectedIndex(index);
+        });
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        float width = tab1.getWidth();
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        float pressX = tab1.getLeft() + width * 0.8f;
+        long now = SystemClock.uptimeMillis();
+        RectF before = indicatorRect(bar);
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, pressX, y);
+        assertEquals("按下有效标签应立即预览命中槽", 1f, targetValue(bar), 0.01f);
+        RectF afterDown = indicatorRect(bar);
+        assertEquals("按下瞬间不跳变", before.left, afterDown.left, 0.5f);
+        idleFor(48L);
+        RectF mid = indicatorRect(bar);
+        assertTrue("按住后应弹向命中槽",
+                mid.left > before.left && mid.left < tab1.getLeft());
+        idleFor(400);
+        assertIndicatorAtTab(bar, 1);
+        assertTrue("偏心按压保持相对位置，不把指示器中心吸到手指 x",
+                Math.abs(indicatorRect(bar).centerX() - pressX) > width * 0.2f);
+        assertEquals(0, calls.get());
+
+        now = SystemClock.uptimeMillis();
+        float movedX = pressX + width;
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, movedX, y);
+        assertEquals("相对位移一格应累积到下一槽", 2f, targetValue(bar), 0.04f);
+        idleFor(400);
+        assertIndicatorAtTab(bar, 2);
+        assertTrue("指示器中心仍保留偏心偏移",
+                Math.abs(indicatorRect(bar).centerX() - movedX) > width * 0.2f);
+        assertEquals("拖动预览期间不提交", 0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_UP, movedX, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals("松手只提交一次", 1, calls.get());
+        assertEquals(2, last.get());
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+        detach(activity);
+    }
+
+    @Test
+    public void dragAccumulatesRelativeDisplacementAndSnapsByRoundedTarget() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab0 = bar.tabViewAt(0);
+        View tab1 = bar.tabViewAt(1);
+        float width = tab0.getWidth();
+        float y = tab0.getTop() + tab0.getHeight() / 2f;
+
+        // 偏心按在左侧：分两段累积相对位移，超过 0.5 槽宽但手指仍在原槽内，取整后吸附到下一槽。
+        float pressX = tab0.getLeft() + width * 0.1f;
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, pressX, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE,
+                pressX + width * 0.30f, y);
+        assertEquals(0.30f, targetValue(bar), 0.04f);
+        dispatch(bar, now, now + 24L, MotionEvent.ACTION_MOVE,
+                pressX + width * 0.62f, y);
+        assertEquals(0.62f, targetValue(bar), 0.04f);
+        assertEquals("拖动预览不提交", 0, calls.get());
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP,
+                pressX + width * 0.62f, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals("目标 0.62 应四舍五入到下一槽", 1, calls.get());
+        assertEquals(1, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 1);
+
+        // 反向累计 0.40：目标 0.60 仍取整为 1，不提交。
+        pressX = tab1.getLeft() + width * 0.1f;
+        y = tab1.getTop() + tab1.getHeight() / 2f;
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, pressX, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE,
+                pressX - width * 0.40f, y);
+        assertEquals(0.60f, targetValue(bar), 0.04f);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP,
+                pressX - width * 0.40f, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals("取整与当前选中一致时不提交", 1, calls.get());
+        assertEquals(1, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 1);
+
+        // 累计 0.45：低于半槽边界取整回当前槽之前，提交一次。
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, pressX, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE,
+                pressX - width * 0.55f, y);
+        assertEquals(0.45f, targetValue(bar), 0.04f);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP,
+                pressX - width * 0.55f, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals(2, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+        detach(activity);
+    }
+
+    @Test
+    public void dragUsesRealSlotWidthsWithUnequalSidesAndGap() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = new Os3FloatingBar(activity);
+        List<Os3FloatingBar.TabItem> items = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            items.add(new Os3FloatingBar.TabItem("标签" + i, null));
+        }
+        bar.setTabs(items);
+        bar.setCenterGapVisible(true);
+        int widthPx = 800;
+        FrameLayout root = new FrameLayout(activity);
+        root.addView(bar, new FrameLayout.LayoutParams(
+                widthPx, ViewGroup.LayoutParams.WRAP_CONTENT));
+        activity.setContentView(root);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        bar.measure(
+                View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        bar.layout(0, 0, bar.getMeasuredWidth(), bar.getMeasuredHeight());
+        assertEquals(widthPx, bar.getWidth());
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab0 = bar.tabViewAt(0);
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        View tab3 = bar.tabViewAt(3);
+        View tab4 = bar.tabViewAt(4);
+        assertTrue("搜索开启后左右两侧槽宽应不等",
+                tab0.getWidth() < tab3.getWidth());
+
+        float y = tab0.getTop() + tab0.getHeight() / 2f;
+        float startX = tab0.getLeft() + 1f;
+        float endX = startX + tab0.getWidth();
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, startX, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, endX, y);
+        assertEquals("按真实窄槽宽移动一槽应前进一格",
+                1f, targetValue(bar), 0.05f);
+        idleFor(400);
+        assertIndicatorAtTab(bar, 1);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, endX, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals(1, calls.get());
+        assertEquals(1, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 1);
+
+        y = tab3.getTop() + tab3.getHeight() / 2f;
+        startX = tab3.getLeft() + 1f;
+        endX = startX + tab3.getWidth();
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, startX, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, endX, y);
+        assertEquals("按真实宽槽宽移动一槽应前进一格",
+                4f, targetValue(bar), 0.05f);
+        idleFor(400);
+        assertIndicatorAtTab(bar, 4);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, endX, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals(2, calls.get());
+        assertEquals(4, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 4);
+
+        y = tab2.getTop() + tab2.getHeight() / 2f;
+        startX = centerX(tab2);
+        endX = centerX(tab3);
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, startX, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, endX, y);
+        assertEquals("跨发布槽中心到中心仍应映射一格",
+                3f, targetValue(bar), 0.05f);
+        idleFor(400);
+        assertIndicatorAtTab(bar, 3);
+        assertEquals("跨发布槽预览期间不提交", 2, calls.get());
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, endX, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals(3, calls.get());
+        assertEquals(3, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 3);
+        detach(activity);
+    }
+
+    @Test
+    public void rapidReverseCarriesDisplacementAndVelocity() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab0 = bar.tabViewAt(0);
+        View tab1 = bar.tabViewAt(1);
+        float width = tab0.getWidth();
+        float y = tab0.getTop() + tab0.getHeight() / 2f;
+        float startX = centerX(tab0);
+        long down = SystemClock.uptimeMillis();
+        dispatch(bar, down, down, MotionEvent.ACTION_DOWN, startX, y);
+        float rightX = startX + width * 0.8f;
+        dispatch(bar, down, down + 16L, MotionEvent.ACTION_MOVE, rightX, y);
+        idleFor(32L);
+        assertTrue("向右拖动指示器右移",
+                indicatorRect(bar).left > tab0.getLeft() + 1f);
+        assertTrue("向右运动的速度形变应为正", dragStretch(bar) > 0f);
+
+        RectF beforeReverse = indicatorRect(bar);
+        assertTrue(beforeReverse.left < tab1.getLeft());
+        float reverseX = startX + width * 0.2f;
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, reverseX, y);
+        RectF afterReverseMove = indicatorRect(bar);
+        assertEquals("反向 MOVE 不应跳变位移",
+                beforeReverse.left, afterReverseMove.left, 0.5f);
+        assertEquals("反向目标应更新", 0.2f, targetValue(bar), 0.05f);
+        idleFor(16L);
+        assertTrue("承接原速度，反向初期仍保持正向速度形变",
+                dragStretch(bar) > 0f);
+        idleFor(96L);
+        assertTrue("随后速度应转向", dragStretch(bar) < 0f);
+        idleFor(400L);
+        RectF reversed = indicatorRect(bar);
+        assertTrue("回弹中间值停在相对位移处",
+                reversed.left > tab0.getLeft() + tab0.getWidth() * 0.1f
+                        && reversed.left < tab0.getLeft() + tab0.getWidth() * 0.4f);
+
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, down, now, MotionEvent.ACTION_UP, reverseX, y);
+        idleFor(600);
+        assertEquals(0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+        detach(activity);
+    }
+
+    @Test
+    public void repressDuringSelectionInterruptsWithoutJump() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        bar.setSelectedIndex(3);
+        Object running = animator(bar);
+        assertNotNull(running);
+        idleFor(48L);
+        RectF before = indicatorRect(bar);
+        assertTrue("动画中间值应位于起始槽与目标槽之间",
+                before.left > tab1.getLeft() && before.left < tab2.getLeft());
+
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        assertEquals("再按下命中槽应成为新目标", 1f, targetValue(bar), 0.01f);
+        RectF afterDown = indicatorRect(bar);
+        assertEquals("再按下承接当前位置不跳变",
+                before.left, afterDown.left, 0.5f);
+        assertEquals(before.right, afterDown.right, 0.5f);
+        assertSame("驱动动画不重置", running, animator(bar));
+        idleFor(48L);
+        assertTrue("新目标应接管并偏离原过渡",
+                indicatorRect(bar).left < tab2.getLeft());
+
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_UP, centerX(tab1), y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(1000);
+        assertEquals("点击只提交一次", 1, calls.get());
+        assertEquals(1, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 1);
+        detach(activity);
+    }
+
+    @Test
+    public void reboundIntermediateAndSettledStateClean() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, true);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab0 = bar.tabViewAt(0);
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        float startX = centerX(tab1);
+        float previewX = centerX(tab2);
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, startX, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, previewX, y);
+        idleFor(400);
+        assertIndicatorAtTab(bar, 2);
+        float maxBand = 4f * activity.getResources().getDisplayMetrics().density;
+        float draggedOffset = capsuleOffset(bar);
+        assertTrue("整栏牵引应产生偏移", draggedOffset > 0f);
+        assertTrue("整栏牵引不得超过 4dp", draggedOffset <= maxBand + 0.01f);
+        assertEquals("胶囊位移与牵引偏移一致",
+                draggedOffset, bar.getTranslationX(), 0.01f);
+
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_CANCEL, previewX, y);
+        idleFor(16L);
+        RectF mid = indicatorRect(bar);
+        assertTrue("回弹中间值应位于目标槽与当前选中槽之间",
+                mid.left > tab0.getLeft() + 0.5f
+                        && mid.left < tab2.getLeft() - 0.5f);
+        float midOffset = capsuleOffset(bar);
+        assertTrue("整栏回弹中间值应存在",
+                midOffset > 0f && midOffset < draggedOffset);
+        assertEquals(midOffset, bar.getTranslationX(), 0.01f);
+        idleFor(800);
+        assertEquals(0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+        assertEquals("整栏偏移应回零", 0f, capsuleOffset(bar), 0.0001f);
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
+        assertEquals(0f, targetValue(bar), 0.0001f);
+        detach(activity);
+    }
+
+    @Test
+    public void detachResetsMotionOffsetAndTicker() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, true);
+        List<Float> offsets = new ArrayList<>();
+        bar.setOnCapsuleOffsetChanged(offset -> offsets.add(offset));
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+        idleFor(48L);
+        float offset = capsuleOffset(bar);
+        assertTrue("拖动期间应产生胶囊偏移", offset > 0f);
+        assertEquals(offset, bar.getTranslationX(), 0.01f);
+        assertNotNull("拖动期间应有动画驱动", animator(bar));
+
+        detach(activity);
+        assertNull("卸载应停止动画驱动", animator(bar));
+        assertEquals(0f, dragStretch(bar), 0.0001f);
+        assertEquals(0f, capsuleOffset(bar), 0.0001f);
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
+        assertFalse(offsets.isEmpty());
+        assertEquals(0f, offsets.get(offsets.size() - 1), 0.0001f);
+        assertSettledAtTab(bar, 0);
+    }
+
+    @Test
+    public void disabledAnimationsSettleImmediatelyWithoutResidual() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        float[] oldScale = applyAnimatorScale(activity, 0f);
+        try {
+            Os3FloatingBar bar = attachBar(activity, 4, true);
+            AtomicInteger calls = new AtomicInteger();
+            bar.setOnTabSelectedListener(index -> {
+                calls.incrementAndGet();
+                bar.setSelectedIndex(index);
+            });
+            View tab1 = bar.tabViewAt(1);
+            View tab2 = bar.tabViewAt(2);
+            View tab3 = bar.tabViewAt(3);
+            float y = tab1.getTop() + tab1.getHeight() / 2f;
+            long now = SystemClock.uptimeMillis();
+            dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+            assertEquals(1f, targetValue(bar), 0.001f);
+            assertIndicatorAtTab(bar, 1);
+            assertNull("动画禁用时不应启动驱动", animator(bar));
+            assertEquals(0f, dragStretch(bar), 0.0001f);
+            assertEquals(0f, capsuleOffset(bar), 0.0001f);
+            assertEquals(0f, bar.getTranslationX(), 0.0001f);
+
+            dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+            assertEquals(2f, targetValue(bar), 0.01f);
+            assertIndicatorAtTab(bar, 2);
+            assertNull(animator(bar));
+            assertEquals(0f, capsuleOffset(bar), 0.0001f);
+            assertEquals(0f, bar.getTranslationX(), 0.0001f);
+            assertEquals(0, calls.get());
+
+            dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, centerX(tab2), y);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(1, calls.get());
+            assertEquals(2, bar.getSelectedIndex());
+            assertSettledAtTab(bar, 2);
+
+            now = SystemClock.uptimeMillis();
+            dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab2), y);
+            dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab3), y);
+            assertIndicatorAtTab(bar, 3);
+            dispatch(bar, now, now + 32L, MotionEvent.ACTION_CANCEL, centerX(tab3), y);
+            assertSettledAtTab(bar, 2);
+            assertEquals(1, calls.get());
+
+            bar.setSelectedIndex(0);
+            assertEquals(0, bar.getSelectedIndex());
+            assertEquals(0f, targetValue(bar), 0.001f);
+            assertSettledAtTab(bar, 0);
+        } finally {
+            restoreAnimatorScale(activity, oldScale);
+        }
+        detach(activity);
+    }
+
+    @Test
+    public void animationScaleTwoUsesUnifiedUptimeClock() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        float[] oldScale = applyAnimatorScale(activity, 2f);
+        try {
+            Os3FloatingBar bar = attachBar(activity, 4, false);
+            AtomicInteger calls = new AtomicInteger();
+            bar.setOnTabSelectedListener(index -> {
+                calls.incrementAndGet();
+                bar.setSelectedIndex(index);
+            });
+            RectF start = indicatorRect(bar);
+            View target = bar.tabViewAt(2);
+            bar.setSelectedIndex(2);
+            Object running = animator(bar);
+            assertNotNull(running);
+            idleFor(48L);
+            RectF mid = indicatorRect(bar);
+            float span = target.getLeft() - start.left;
+            assertTrue("倍率 2 下仍按统一时钟推进",
+                    mid.left > start.left + span * 0.2f
+                            && mid.left < start.left + span * 0.8f);
+            assertSame(running, animator(bar));
+            idleFor(800L);
+            assertEquals(2, bar.getSelectedIndex());
+            assertSettledAtTab(bar, 2);
+
+            View tab0 = bar.tabViewAt(0);
+            View tab1 = bar.tabViewAt(1);
+            View tab2 = bar.tabViewAt(2);
+            float y = tab0.getTop() + tab0.getHeight() / 2f;
+            long now = SystemClock.uptimeMillis();
+            dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab0), y);
+            dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab1), y);
+            idleFor(48L);
+            RectF dragMid = indicatorRect(bar);
+            assertTrue("倍率 2 下拖动预览仍按统一时钟推进",
+                    dragMid.left > tab1.getLeft() && dragMid.left < tab2.getLeft());
+            dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, centerX(tab1), y);
+            idleFor(800L);
+            assertEquals(1, calls.get());
+            assertEquals(1, bar.getSelectedIndex());
+            assertSettledAtTab(bar, 1);
+        } finally {
+            restoreAnimatorScale(activity, oldScale);
+        }
+        detach(activity);
+    }
+
+    @Test
+    public void tickerContinuesAcrossTenSecondWindow() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab0 = bar.tabViewAt(0);
+        View tab3 = bar.tabViewAt(3);
+        float y = tab0.getTop() + tab0.getHeight() / 2f;
+        float leftX = tab0.getLeft() + 2f;
+        float rightX = tab3.getRight() - 2f;
+        long down = SystemClock.uptimeMillis();
+        dispatch(bar, down, down, MotionEvent.ACTION_DOWN, centerX(tab0), y);
+        long tickerStart = SystemClock.uptimeMillis();
+        int step = 0;
+        while (SystemClock.uptimeMillis() - tickerStart < 9800L) {
+            float x = (step % 2 == 0) ? rightX : leftX;
+            step++;
+            long now = SystemClock.uptimeMillis();
+            dispatch(bar, now, now, MotionEvent.ACTION_MOVE, x, y);
+            idleFor(100L);
+        }
+        long remaining = tickerStart + 10000L - SystemClock.uptimeMillis();
+        assertTrue("应接近 10 秒窗口边界", remaining > 0L && remaining <= 300L);
+        if (remaining > 180L) {
+            idleFor(remaining - 150L);
+            remaining = tickerStart + 10000L - SystemClock.uptimeMillis();
+        }
+        assertTrue(remaining > 0L && remaining <= 200L);
+        float finalX = (step % 2 == 0) ? rightX : leftX;
+        long finalTime = SystemClock.uptimeMillis();
+        dispatch(bar, finalTime, finalTime, MotionEvent.ACTION_MOVE, finalX, y);
+        idleFor(remaining + 64L);
+        assertNotNull("跨 10 秒窗口后应续帧", animator(bar));
+        RectF atBoundary = indicatorRect(bar);
+        idleFor(64L);
+        RectF after = indicatorRect(bar);
+        assertTrue("续帧后指示器应继续运动",
+                Math.abs(after.left - atBoundary.left) > 0.05f
+                        || Math.abs(after.right - atBoundary.right) > 0.05f);
+        assertNotNull(animator(bar));
+        long cancelTime = SystemClock.uptimeMillis();
+        dispatch(bar, down, cancelTime, MotionEvent.ACTION_CANCEL, finalX, y);
+        idleFor(1200L);
+        assertEquals(0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+        detach(activity);
+    }
+
+    @Test
+    public void pressedAsyncHostSelectionKeepsGestureTargetBase() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        assertEquals(1f, targetValue(bar), 0.01f);
+        bar.setSelectedIndex(2);
+        assertEquals(2, bar.getSelectedIndex());
+        assertEquals("PRESSED 期间宿主异步改选不得改写手势基准",
+                1f, targetValue(bar), 0.01f);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+        assertEquals("应从按下基准 1 累加一格", 2f, targetValue(bar), 0.04f);
+        idleFor(400L);
+        assertIndicatorAtTab(bar, 2);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, centerX(tab2), y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(800L);
+        assertEquals("松手目标与宿主当前选中一致时不重复提交", 0, calls.get());
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+
+        bar.setSelectedIndex(3);
+        idleFor(600L);
+        assertEquals(3, bar.getSelectedIndex());
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab1), y);
+        assertEquals(1f, targetValue(bar), 0.01f);
+        bar.setSelectedIndex(2);
+        assertEquals(2, bar.getSelectedIndex());
+        assertEquals(1f, targetValue(bar), 0.01f);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+        assertEquals(2f, targetValue(bar), 0.04f);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_CANCEL, centerX(tab2), y);
+        idleFor(800L);
+        assertEquals(0, calls.get());
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+        detach(activity);
+    }
+
+    @Test
+    public void transparentCornerUpCancelsClickAndSubmit() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab0 = bar.tabViewAt(0);
+        View tab2 = bar.tabViewAt(2);
+        float y = tab0.getTop() + tab0.getHeight() / 2f;
+        float cornerX = 6f;
+        float cornerY = 6f;
+        long now = SystemClock.uptimeMillis();
+        assertFalse("未接管圆角外 DOWN 应拒绝",
+                dispatchTouch(bar, now, now, MotionEvent.ACTION_DOWN, cornerX, cornerY));
+        assertFalse("未接管圆角外 UP 应与 DOWN 一致拒绝",
+                dispatchTouch(bar, now, now + 16L, MotionEvent.ACTION_UP, cornerX, cornerY));
+
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab0), y);
+        assertTrue("已接管手势在圆角外抬起应派发取消",
+                dispatchTouch(bar, now, now + 16L, MotionEvent.ACTION_UP, cornerX, cornerY));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(800L);
+        assertEquals("圆角外抬起不得触发子项点击", 0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, centerX(tab0), y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, centerX(tab2), y);
+        assertTrue("拖动中在圆角外抬起应派发取消",
+                dispatchTouch(bar, now, now + 32L, MotionEvent.ACTION_UP, cornerX, cornerY));
+        idleFor(1000L);
+        assertEquals("圆角外抬起不得提交拖放选择", 0, calls.get());
+        assertEquals(0, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 0);
+        detach(activity);
+    }
+
+    @Test
+    public void roundedCapsuleDownAndUpHitConsistently() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Os3FloatingBar bar = attachBar(activity, 4, false);
+        AtomicInteger calls = new AtomicInteger();
+        bar.setOnTabSelectedListener(index -> {
+            calls.incrementAndGet();
+            bar.setSelectedIndex(index);
+        });
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        long now = SystemClock.uptimeMillis();
+        assertFalse("透明圆角 DOWN 应放行",
+                dispatchTouch(bar, now, now, MotionEvent.ACTION_DOWN, 1f, 1f));
+        assertFalse("透明圆角 UP 应与 DOWN 一致放行",
+                dispatchTouch(bar, now, now + 16L, MotionEvent.ACTION_UP, 1f, 1f));
+        assertTrue("胶囊内 DOWN 应命中",
+                dispatchTouch(bar, now, now + 32L, MotionEvent.ACTION_DOWN,
+                        centerX(tab1), y));
+        assertTrue("胶囊内 UP 应命中",
+                dispatchTouch(bar, now, now + 48L, MotionEvent.ACTION_UP,
+                        centerX(tab1), y));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        idleFor(600);
+        assertEquals(1, calls.get());
+        assertEquals(1, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 1);
+
+        int callsBefore = calls.get();
+        now = SystemClock.uptimeMillis();
+        assertTrue(dispatchTouch(bar, now, now, MotionEvent.ACTION_DOWN,
+                centerX(tab1), y));
+        assertTrue(dispatchTouch(bar, now, now + 16L, MotionEvent.ACTION_MOVE,
+                centerX(tab2), y));
+        assertTrue("进行中的手势在透明圆角抬起仍应交付取消",
+                dispatchTouch(bar, now, now + 32L, MotionEvent.ACTION_UP, 1f, 1f));
+        idleFor(800);
+        assertEquals(callsBefore, calls.get());
+        assertEquals(1, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 1);
+        detach(activity);
     }
 
     private static Os3FloatingBar attachThemedBar(
@@ -792,9 +1464,68 @@ public class Os3FloatingBarTest {
 
     private static void dispatch(View view, long downTime, long eventTime,
                                  int action, float x, float y) {
+        dispatchTouch(view, downTime, eventTime, action, x, y);
+    }
+
+    private static float[] applyAnimatorScale(Activity activity, float scale) {
+        float oldSetting = Float.NaN;
+        try {
+            oldSetting = Settings.Global.getFloat(
+                    activity.getContentResolver(),
+                    Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
+            Settings.Global.putFloat(activity.getContentResolver(),
+                    Settings.Global.ANIMATOR_DURATION_SCALE, scale);
+        } catch (Throwable ignored) {
+            oldSetting = Float.NaN;
+        }
+        float oldField = Float.NaN;
+        try {
+            Field field = ValueAnimator.class.getDeclaredField("sDurationScale");
+            field.setAccessible(true);
+            oldField = field.getFloat(null);
+            field.setFloat(null, scale);
+        } catch (Throwable ignored) {
+        }
+        invokeShadowDurationScale(scale);
+        return new float[]{oldSetting, oldField};
+    }
+
+    private static void invokeShadowDurationScale(float scale) {
+        try {
+            Class<?> shadow = Class.forName("org.robolectric.shadows.ShadowValueAnimator");
+            Method method = shadow.getDeclaredMethod("setDurationScale", float.class);
+            method.setAccessible(true);
+            method.invoke(null, scale);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void restoreAnimatorScale(Activity activity, float[] old) {
+        if (!Float.isNaN(old[0])) {
+            try {
+                Settings.Global.putFloat(activity.getContentResolver(),
+                        Settings.Global.ANIMATOR_DURATION_SCALE, old[0]);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!Float.isNaN(old[1])) {
+            try {
+                Field field = ValueAnimator.class.getDeclaredField("sDurationScale");
+                field.setAccessible(true);
+                field.setFloat(null, old[1]);
+            } catch (Throwable ignored) {
+            }
+        }
+        float restoreScale = Float.isNaN(old[1]) ? 1f : old[1];
+        invokeShadowDurationScale(restoreScale);
+    }
+
+    private static boolean dispatchTouch(View view, long downTime, long eventTime,
+                                         int action, float x, float y) {
         MotionEvent event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
-        view.dispatchTouchEvent(event);
+        boolean handled = view.dispatchTouchEvent(event);
         event.recycle();
+        return handled;
     }
 
     private static void dispatchPointers(View view, long downTime, long eventTime,
@@ -835,6 +1566,14 @@ public class Os3FloatingBarTest {
         return ((Float) barField("mDragStretch").get(bar)).floatValue();
     }
 
+    private static float targetValue(Os3FloatingBar bar) throws Exception {
+        return ((Float) barField("mTargetValue").get(bar)).floatValue();
+    }
+
+    private static float capsuleOffset(Os3FloatingBar bar) throws Exception {
+        return ((Float) barField("mCapsuleOffsetPx").get(bar)).floatValue();
+    }
+
     private static Field barField(String name) throws Exception {
         Field field = Os3FloatingBar.class.getDeclaredField(name);
         field.setAccessible(true);
@@ -854,5 +1593,7 @@ public class Os3FloatingBarTest {
         assertIndicatorAtTab(bar, index);
         assertNull(animator(bar));
         assertEquals(0f, dragStretch(bar), 0.0001f);
+        assertEquals(0f, capsuleOffset(bar), 0.0001f);
+        assertEquals(0f, bar.getTranslationX(), 0.0001f);
     }
 }
