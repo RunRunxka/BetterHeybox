@@ -10,18 +10,24 @@ import static org.junit.Assert.assertTrue;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Application;
+import android.content.Context;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.graphics.RectF;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
+import android.view.ContextThemeWrapper;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -586,6 +592,117 @@ public class Os3FloatingBarTest {
     }
 
     @Test
+    public void colorsResolveQwea0LightAndDarkPalette() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        Context lightCtx = new ContextThemeWrapper(
+                activity, android.R.style.Theme_Material_Light);
+        Os3FloatingColors light = Os3FloatingColors.resolve(lightCtx);
+        assertEquals(255, light.getContainerColor() >>> 24);
+        assertEquals(0x8C000000, light.getContentColor());
+        assertEquals(0xE6000000, light.getActiveContentColor());
+        assertEquals(0x26000000, light.getIndicatorColor());
+        assertEquals(Color.argb(26, 0, 0, 0), light.getShadowColor());
+
+        Context darkCtx = new ContextThemeWrapper(
+                activity, android.R.style.Theme_Material);
+        Os3FloatingColors dark = Os3FloatingColors.resolve(darkCtx);
+        assertEquals(255, dark.getContainerColor() >>> 24);
+        assertEquals(0xB8FFFFFF, dark.getContentColor());
+        assertEquals(0xFFFFFFFF, dark.getActiveContentColor());
+        assertEquals(0x26FFFFFF, dark.getIndicatorColor());
+        assertEquals(Color.argb(51, 0, 0, 0), dark.getShadowColor());
+    }
+
+    @Test
+    public void tabContentColorsFollowSelectionAndThemeSwitchWhileAnimating() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        ContextThemeWrapper themed = new ContextThemeWrapper(
+                activity, android.R.style.Theme_Material_Light);
+        Os3FloatingBar bar = attachThemedBar(activity, themed, 3);
+        assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
+
+        bar.setSelectedIndex(1);
+        assertTabContentColors(bar, 1, 0xE6000000, 0x8C000000);
+
+        bar.setSelectedIndex(2);
+        Object running = animator(bar);
+        assertNotNull("选择应启动过渡动画", running);
+        themed.setTheme(android.R.style.Theme_Material);
+        Configuration config = new Configuration(
+                themed.getResources().getConfiguration());
+        config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
+                | Configuration.UI_MODE_NIGHT_YES;
+        bar.dispatchConfigurationChanged(config);
+        assertSame("主题切换不应打断选择动画", running, animator(bar));
+        assertEquals(2, bar.getSelectedIndex());
+        assertTabContentColors(bar, 2, 0xFFFFFFFF, 0xB8FFFFFF);
+        idleFor(400);
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+        assertTabContentColors(bar, 2, 0xFFFFFFFF, 0xB8FFFFFF);
+
+        themed.setTheme(android.R.style.Theme_Material_Light);
+        bar.refreshTheme();
+        assertTabContentColors(bar, 2, 0xE6000000, 0x8C000000);
+    }
+
+    @Test
+    public void pressDragCancelAndRejectedSelectionKeepPaletteSync() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        ContextThemeWrapper themed = new ContextThemeWrapper(
+                activity, android.R.style.Theme_Material_Light);
+        Os3FloatingBar bar = attachThemedBar(activity, themed, 4);
+        View tab1 = bar.tabViewAt(1);
+        View tab2 = bar.tabViewAt(2);
+        View tab3 = bar.tabViewAt(3);
+        float y = tab1.getTop() + tab1.getHeight() / 2f;
+        float x1 = centerX(tab1);
+        float x2 = centerX(tab2);
+        float x3 = centerX(tab3);
+
+        long now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x1, y);
+        assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x2, y);
+        assertIndicatorAtTab(bar, 2);
+        assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_CANCEL, x2, y);
+        idleFor(400);
+        assertSettledAtTab(bar, 0);
+        assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
+
+        bar.setOnTabSelectedListener(index -> bar.setSelectedIndex(index));
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x1, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x2, y);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, x2, y);
+        idleFor(400);
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+        assertTabContentColors(bar, 2, 0xE6000000, 0x8C000000);
+
+        bar.setOnTabSelectedListener(index -> {
+            // 模拟宿主拒绝切换：最终选中保持不变。
+        });
+        now = SystemClock.uptimeMillis();
+        dispatch(bar, now, now, MotionEvent.ACTION_DOWN, x2, y);
+        dispatch(bar, now, now + 16L, MotionEvent.ACTION_MOVE, x3, y);
+        dispatch(bar, now, now + 32L, MotionEvent.ACTION_UP, x3, y);
+        idleFor(400);
+        assertEquals(2, bar.getSelectedIndex());
+        assertSettledAtTab(bar, 2);
+        assertTabContentColors(bar, 2, 0xE6000000, 0x8C000000);
+
+        bar.setSelectedIndex(0);
+        assertTabContentColors(bar, 0, 0xE6000000, 0x8C000000);
+        themed.setTheme(android.R.style.Theme_Material);
+        bar.refreshTheme();
+        assertTabContentColors(bar, 0, 0xFFFFFFFF, 0xB8FFFFFF);
+        bar.setSelectedIndex(3);
+        assertTabContentColors(bar, 3, 0xFFFFFFFF, 0xB8FFFFFF);
+    }
+
+    @Test
     public void colorsExposeStableCapsuleAndFifteenPercentIndicator() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         Os3FloatingColors colors = Os3FloatingColors.resolve(activity);
@@ -596,6 +713,47 @@ public class Os3FloatingBarTest {
                 colors.getIndicatorColor() & 0x00FFFFFF);
         assertEquals(Os3FloatingMetrics.selectedTint(colors.getActiveContentColor()),
                 colors.getIndicatorColor());
+    }
+
+    private static Os3FloatingBar attachThemedBar(
+            Activity activity, Context themed, int tabCount) {
+        Os3FloatingBar bar = new Os3FloatingBar(themed);
+        List<Os3FloatingBar.TabItem> items = new ArrayList<>(tabCount);
+        for (int i = 0; i < tabCount; i++) {
+            items.add(new Os3FloatingBar.TabItem("标签" + i,
+                    new ColorDrawable(Color.BLUE)));
+        }
+        bar.setTabs(items);
+        FrameLayout root = new FrameLayout(activity);
+        root.addView(bar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        activity.setContentView(root);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        if (bar.getWidth() <= 0) {
+            bar.measure(
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            bar.layout(0, 0, bar.getMeasuredWidth(), bar.getMeasuredHeight());
+        }
+        assertNotNull(bar.tabViewAt(0));
+        assertTrue(bar.tabViewAt(0).getWidth() > 0);
+        return bar;
+    }
+
+    private static void assertTabContentColors(Os3FloatingBar bar, int selected,
+                                               int activeColor, int normalColor) {
+        for (int i = 0; i < bar.getTabCount(); i++) {
+            ViewGroup tab = (ViewGroup) bar.tabViewAt(i);
+            ImageView icon = (ImageView) tab.getChildAt(0);
+            TextView label = (TextView) tab.getChildAt(1);
+            int expected = i == selected ? activeColor : normalColor;
+            assertEquals("label " + i, expected, label.getCurrentTextColor());
+            assertNotNull("icon tint " + i, icon.getImageTintList());
+            assertEquals("icon " + i, expected,
+                    icon.getImageTintList().getDefaultColor());
+            assertEquals(i == selected, tab.isSelected());
+        }
     }
 
     private static Os3FloatingBar attachBar(Activity activity, int tabCount, boolean gap) {

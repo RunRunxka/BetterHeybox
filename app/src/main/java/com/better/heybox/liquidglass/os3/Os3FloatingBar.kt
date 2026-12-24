@@ -392,6 +392,31 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         resetGeometryState()
     }
 
+    private fun isInRoundedCapsule(x: Float, y: Float): Boolean {
+        if (width <= 0 || height <= 0) {
+            return false
+        }
+        if (x < 0f || x >= width || y < 0f || y >= height) {
+            return false
+        }
+        val radius = min(width, height) / 2f
+        val cx = x.coerceIn(radius, width - radius)
+        val cy = y.coerceIn(radius, height - radius)
+        val dx = x - cx
+        val dy = y - cy
+        return dx * dx + dy * dy <= radius * radius
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN
+            && !isInRoundedCapsule(event.x, event.y)
+        ) {
+            resetGestureTracking()
+            return false
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {

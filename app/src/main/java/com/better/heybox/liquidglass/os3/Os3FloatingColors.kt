@@ -13,15 +13,23 @@ internal data class Os3FloatingColors(
     val shadowColor: Int
 ) {
     companion object {
+        // 图文配色对齐原版 QWEA0 LiquidGlassTabBar.updateTabStyles：
+        // 浅色（overLight）选中 0xE6000000、未选中 0x8C000000；
+        // 深色选中 0xFFFFFFFF、未选中 0xB8FFFFFF。
+        private const val LIGHT_CONTENT = 0x8C000000.toInt()
+        private const val LIGHT_ACTIVE_CONTENT = 0xE6000000.toInt()
+        private const val DARK_CONTENT = 0xB8FFFFFF.toInt()
+        private const val DARK_ACTIVE_CONTENT = 0xFFFFFFFF.toInt()
+
         @JvmStatic
         fun resolve(context: Context): Os3FloatingColors {
-            val accent = ThemeUtils.resolveAccent(context)
             val dark = ThemeUtils.isDarkTheme(context)
+            val activeContent = if (dark) DARK_ACTIVE_CONTENT else LIGHT_ACTIVE_CONTENT
             return Os3FloatingColors(
                 containerColor = ThemeUtils.surfaceVariantColor(context),
-                indicatorColor = Os3FloatingMetrics.selectedTint(accent),
-                contentColor = ThemeUtils.textPrimaryColor(context),
-                activeContentColor = accent,
+                indicatorColor = Os3FloatingMetrics.selectedTint(activeContent),
+                contentColor = if (dark) DARK_CONTENT else LIGHT_CONTENT,
+                activeContentColor = activeContent,
                 shadowColor = shadowColor(dark)
             )
         }

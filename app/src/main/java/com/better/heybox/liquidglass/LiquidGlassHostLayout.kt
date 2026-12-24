@@ -51,6 +51,7 @@ internal class LiquidGlassHostLayout(
 
     private var mExternalRenderer: Boolean = false
     private var mOs3MultiTouchBlocked: Boolean = false
+    private var mOs3TipsView: View? = null
 
     private val mBackdropPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val mTintPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -92,20 +93,126 @@ internal class LiquidGlassHostLayout(
         mExternalRenderer = active
     }
 
-    private fun hasOs3FloatingBar(): Boolean {
+    fun setOs3TipsView(view: View?) {
+        mOs3TipsView = view
+    }
+
+    private fun os3FloatingBar(): Os3FloatingBar? {
         for (i in 0 until childCount) {
-            if (getChildAt(i) is Os3FloatingBar) {
-                return true
+            val child = getChildAt(i)
+            if (child is Os3FloatingBar) {
+                return child
             }
         }
-        return false
+        return null
+    }
+
+    private fun isInOs3Capsule(bar: Os3FloatingBar, x: Float, y: Float): Boolean {
+        if (bar.width <= 0 || bar.height <= 0) {
+            return false
+        }
+        val left = bar.left.toFloat()
+        val top = bar.top.toFloat()
+        val right = bar.right.toFloat()
+        val bottom = bar.bottom.toFloat()
+        if (x < left || x >= right || y < top || y >= bottom) {
+            return false
+        }
+        // 胶囊为圆角矩形（圆角半径 = 短边一半），四角透明区域不命中。
+        val radius = Math.min(bar.width, bar.height) / 2f
+        val cx = when {
+            x < left + radius -> left + radius
+            x > right - radius -> right - radius
+            else -> x
+        }
+        val cy = when {
+            y < top + radius -> top + radius
+            y > bottom - radius -> bottom - radius
+            else -> y
+        }
+        val dx = x - cx
+        val dy = y - cy
+        return dx * dx + dy * dy <= radius * radius
+    }
+
+    private fun isInOs3Tips(x: Float, y: Float): Boolean {
+        val tips = mOs3TipsView ?: return false
+        if (tips.parent !== this || tips.getVisibility() != View.VISIBLE) {
+            return false
+        }
+        val tipsLeft = tips.getLeft() + tips.getTranslationX()
+        val tipsTop = tips.getTop() + tips.getTranslationY()
+        if (x < tipsLeft || x >= tipsLeft + tips.width
+            || y < tipsTop || y >= tipsTop + tips.height
+        ) {
+            return false
+        }
+        return isOs3TipsHotspot(tips, x - tipsLeft, y - tipsTop, false)
+    }
+
+    private fun isOs3TipsHotspot(
+        view: View,
+        x: Float,
+        y: Float,
+        ancestorHot: Boolean
+    ): Boolean {
+        if (view.getVisibility() != View.VISIBLE || view.getAlpha() <= 0f) {
+            return false
+        }
+        val bg = view.getBackground()
+        val fg = view.getForeground()
+        val ownVisible = (bg != null && bg.getAlpha() > 0)
+                || (fg != null && fg.getAlpha() > 0)
+        val effective = ancestorHot || view.isClickable || view.isLongClickable
+                || ownVisible
+        if (view is ViewGroup) {
+            var hasVisibleChild = false
+            for (i in view.getChildCount() - 1 downTo 0) {
+                val child = view.getChildAt(i)
+                if (child.getVisibility() != View.VISIBLE) {
+                    continue
+                }
+                hasVisibleChild = true
+                val childLeft = child.getLeft() + child.getTranslationX()
+                        - view.getScrollX()
+                val childTop = child.getTop() + child.getTranslationY()
+                        - view.getScrollY()
+                if (x >= childLeft && x < childLeft + child.width
+                    && y >= childTop && y < childTop + child.height
+                ) {
+                    val localX = x - childLeft
+                    val localY = y - childTop
+                    if (isOs3TipsHotspot(child, localX, localY, effective)) {
+                        return true
+                    }
+                }
+            }
+            if (hasVisibleChild) {
+                return ownVisible
+            }
+        }
+        return effective
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val bar = os3FloatingBar()
+            // 仅胶囊本体（发布槽位于胶囊内）与提示热点接收触摸；其余透明区域放行给下层真实内容。
+            if (bar != null && !isInOs3Capsule(bar, ev.x, ev.y)
+                && !isInOs3Tips(ev.x, ev.y)
+            ) {
+                mOs3MultiTouchBlocked = false
+                return false
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
             mOs3MultiTouchBlocked = false
         }
-        if (ev.pointerCount > 1 && hasOs3FloatingBar()) {
+        if (ev.pointerCount > 1 && os3FloatingBar() != null) {
             // OS3 发布键与标签分属兄弟视图，多指时由宿主统一取消，避免拆分事件误发布或误切页。
             mOs3MultiTouchBlocked = true
             return true

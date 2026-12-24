@@ -53,6 +53,7 @@ import com.example.liquidglass.LiquidGlassTabBar
 import com.example.liquidglass.LiquidGlassView
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
 
@@ -425,6 +426,18 @@ object LiquidGlassInstaller {
         val aboveRule: Int
     ) {
         var ruleModified = false
+        val insetStates: MutableMap<View, InsetState> = WeakHashMap()
+    }
+
+    private class InsetState(
+        var hostBaselinePaddingBottom: Int,
+        val originalClipToPadding: Boolean
+    ) {
+        var ownsPadding = false
+        var lastWrittenPaddingBottom = -1
+        var clipApplied = false
+        var lastWrittenClipToPadding = originalClipToPadding
+        var detachListener: View.OnAttachStateChangeListener? = null
     }
 
     private class BarSnapshot(
@@ -535,6 +548,7 @@ object LiquidGlassInstaller {
             sSyncGen++
             cancelGlassAnimators()
             releaseGlassListeners(snap)
+            discardContentInsets(snap.content)
             clearSnapshotGlobalRefs(snap)
             WindowImmersiveController.forget(snap.activity)
             InWindowTipWatcher.stop()
@@ -629,14 +643,21 @@ object LiquidGlassInstaller {
         val midSnap = snap.midTab
         var ok = releaseGlassListeners(snap)
         val contentSnap = snap.content
-        if (contentSnap != null && contentSnap.ruleModified) {
-            try {
-                val clp = contentSnap.view.getLayoutParams() as RelativeLayout.LayoutParams
-                clp.getRules()[RelativeLayout.ABOVE] = contentSnap.aboveRule
-                contentSnap.view.setLayoutParams(clp)
-                contentSnap.ruleModified = false
-            } catch (t: Throwable) {
-                LiquidGlassLog.logErr("restore content rule failed", t)
+        if (contentSnap != null) {
+            if (contentSnap.ruleModified) {
+                try {
+                    val clp = contentSnap.view.getLayoutParams() as RelativeLayout.LayoutParams
+                    if (clp.getRules()[RelativeLayout.ABOVE] != contentSnap.aboveRule) {
+                        clp.getRules()[RelativeLayout.ABOVE] = contentSnap.aboveRule
+                        contentSnap.view.setLayoutParams(clp)
+                    }
+                    contentSnap.ruleModified = false
+                } catch (t: Throwable) {
+                    LiquidGlassLog.logErr("restore content rule failed", t)
+                    ok = false
+                }
+            }
+            if (!restoreContentInsets(contentSnap)) {
                 ok = false
             }
         }
@@ -770,6 +791,8 @@ object LiquidGlassInstaller {
         sStableTabs = -1
         sBuildSig = ""
         sAppliedOrder.clear()
+        sOs3RecyclerGetManagerMethod.clear()
+        sOs3RecyclerCanScrollMethod.clear()
         restoreHiddenSearchIcons()
         invalidateSearchIconCache()
         sSearchTabIndex = -1
@@ -1183,10 +1206,12 @@ object LiquidGlassInstaller {
             if (contentSnap != null && contentSnap.view.getParent() === root) {
                 val clp = contentSnap.view.getLayoutParams()
                 if (clp is RelativeLayout.LayoutParams) {
-                    contentSnap.ruleModified = true
-                    clp.getRules()[RelativeLayout.ABOVE] =
-                        if (miuixDocked) host.getId() else 0
-                    contentSnap.view.setLayoutParams(clp)
+                    if (sTabBarActive && sTabBarRef.get() is Os3FloatingBar) {
+                        applyOs3ContentInset(host, contentSnap)
+                    } else {
+                        setContentAboveRule(contentSnap,
+                            if (miuixDocked) host.getId() else 0)
+                    }
                 }
             }
 
@@ -1463,6 +1488,9 @@ object LiquidGlassInstaller {
             }
 
             mountCenterButton(activity, host, midTab, tips)
+            if (tabBar is Os3FloatingBar) {
+                (host as LiquidGlassHostLayout).setOs3TipsView(tips)
+            }
             if (!rebuildTabBar(tabBar)) {
                 LiquidGlassLog.log(Log.WARN, "tabbar: initial build failed")
                 return false
@@ -2973,6 +3001,698 @@ object LiquidGlassInstaller {
                 host.getPaddingRight(), target)
         }
         sBasePadBottom = target
+        val snap = sSnapshot
+        if (snap != null) {
+            val contentSnap = snap.content
+            if (contentSnap != null && snap.host === host) {
+                applyOs3ContentInset(host, contentSnap)
+            }
+        }
+    }
+
+    /**
+     * OS3 下每次布局按稳定边界与当前可见主纵向视口更新内容 ABOVE 与滚动补偿：
+     * 仅当视口完整可见、占据稳定区域、具伸展能力、与胶囊水平有交集且展开后完整覆盖胶囊时，
+     * 才解除 ABOVE 并按展开后视口底边与胶囊顶边的实际重叠计算补偿；否则恢复占位 ABOVE=host.id。
+     * 规则仅在值实际变化时写入；padding 按模块/宿主归属与相对基线更新。
+     */
+    private fun applyOs3ContentInset(host: ViewGroup, contentSnap: ContentSnapshot): Boolean {
+        if (!sTabBarActive || sTabBarRef.get() !is Os3FloatingBar) {
+            return false
+        }
+        val snap = sSnapshot ?: return false
+        if (snap.content !== contentSnap || snap.host !== host) {
+            return false
+        }
+        val content = contentSnap.view as? ViewGroup ?: return false
+        if (content.getParent() !== snap.root) {
+            return false
+        }
+        val candidates = findOs3MainVerticalViewports(content)
+        val capsuleRect = os3CapsuleRectInContent(host, content)
+        val stableBottom = os3StableContentBottom(content)
+        val density = host.getResources().getDisplayMetrics().density
+        val capsuleHeight = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density)
+        val hostMargin = (host.getLayoutParams() as? ViewGroup.MarginLayoutParams)
+            ?.bottomMargin ?: 0
+        val fallbackInset = Math.max(0, capsuleHeight + host.getPaddingBottom()
+                + Math.max(0, hostMargin) - content.getPaddingBottom())
+        val selected = ArrayList<View>(candidates.size)
+        val insets = ArrayList<Int>(candidates.size)
+        if (capsuleRect == null) {
+            for (v in candidates) {
+                selected.add(v)
+                insets.add(fallbackInset)
+            }
+        } else {
+            val capsuleLeft = capsuleRect[0]
+            val capsuleTop = capsuleRect[1]
+            val capsuleRight = capsuleRect[2]
+            val capsuleBottom = capsuleRect[3]
+            for (v in candidates) {
+                val rect = os3VisibleRectInContent(v, content) ?: continue
+                if (rect[2] <= capsuleLeft || rect[0] >= capsuleRight) {
+                    continue
+                }
+                val expanded = os3ExpandedRectInContent(
+                    v, content, rect, stableBottom)
+                val expandedBottom = expanded[3]
+                if (expandedBottom < capsuleBottom) {
+                    continue
+                }
+                val overlap = expandedBottom - capsuleTop
+                if (overlap <= 0f) {
+                    continue
+                }
+                selected.add(v)
+                insets.add(Math.ceil(overlap.toDouble()).toInt())
+            }
+            if (selected.isNotEmpty()
+                && hasOs3BlockingFixedInteraction(
+                    content, capsuleRect, stableBottom, selected)
+            ) {
+                selected.clear()
+                insets.clear()
+            }
+        }
+        val targetSet = HashSet<View>(selected)
+        for (v in ArrayList<View>(contentSnap.insetStates.keys)) {
+            if (!targetSet.contains(v)) {
+                val state = contentSnap.insetStates[v] ?: continue
+                restoreInsetValues(v, state)
+            }
+        }
+        if (selected.isEmpty()) {
+            setContentAboveRule(contentSnap, host.getId())
+            return false
+        }
+        for (i in selected.indices) {
+            val v = selected[i]
+            val inset = insets[i]
+            if (inset <= 0) {
+                val state = contentSnap.insetStates[v]
+                if (state != null) {
+                    restoreInsetValues(v, state)
+                }
+            } else {
+                applyInsetToTarget(contentSnap, v, inset)
+            }
+        }
+        setContentAboveRule(contentSnap, 0)
+        return true
+    }
+
+    private fun setContentAboveRule(contentSnap: ContentSnapshot, above: Int): Boolean {
+        val clp = contentSnap.view.getLayoutParams() as? RelativeLayout.LayoutParams
+            ?: return false
+        if (clp.getRules()[RelativeLayout.ABOVE] == above) {
+            return false
+        }
+        clp.getRules()[RelativeLayout.ABOVE] = above
+        contentSnap.ruleModified = true
+        contentSnap.view.setLayoutParams(clp)
+        return true
+    }
+
+    private fun findOs3MainVerticalViewports(content: ViewGroup): List<View> {
+        val targets = ArrayList<View>()
+        val stack = java.util.ArrayDeque<View>()
+        stack.add(content)
+        while (stack.isNotEmpty()) {
+            val v = stack.removeLast()
+            if (v !== content && isOs3VerticalScrollableContent(v)) {
+                if (isOs3VisibleMainViewport(v, content)) {
+                    targets.add(v)
+                }
+                // 纵向滚动容器：不再深入其内部列表项，避免误改嵌套滚动容器。
+                continue
+            }
+            if (v is ViewGroup) {
+                for (i in v.getChildCount() - 1 downTo 0) {
+                    val child = v.getChildAt(i)
+                    if (child != null) {
+                        stack.add(child)
+                    }
+                }
+            }
+        }
+        return targets
+    }
+
+    private fun isOs3VisibleMainViewport(view: View, content: ViewGroup): Boolean {
+        val rect = os3VisibleRectInContent(view, content) ?: return false
+        val width = view.getWidth()
+        val height = view.getHeight()
+        if (width <= 0 || height <= 0) {
+            return false
+        }
+        val visibleWidth = rect[2] - rect[0]
+        val visibleHeight = rect[3] - rect[1]
+        if (visibleWidth + 1f < width || visibleHeight + 1f < height) {
+            return false
+        }
+        // 稳定区域取 content 父容器（root）的可用区域，不随 ABOVE 导致的 content 高度变化。
+        val stableArea = os3StableContentArea(content)
+        val visibleArea = visibleWidth * visibleHeight
+        if (stableArea > 0f && visibleArea * 4f < stableArea) {
+            return false
+        }
+        return isOs3StretchableViewport(view)
+    }
+
+    private fun os3StableContentArea(content: ViewGroup): Float {
+        val root = content.getParent() as? ViewGroup ?: content
+        val width = maxOf(0, root.getWidth()
+                - root.getPaddingLeft() - root.getPaddingRight()).toFloat()
+        val height = maxOf(0, root.getHeight()
+                - root.getPaddingTop() - root.getPaddingBottom()).toFloat()
+        return width * height
+    }
+
+    private fun os3StableContentBottom(content: ViewGroup): Float {
+        val root = content.getParent() as? ViewGroup
+                ?: return content.getHeight().toFloat()
+        return (root.getHeight() - root.getPaddingBottom()).toFloat()
+                - content.getTop() - content.getTranslationY()
+                - content.getPaddingBottom()
+    }
+
+    private fun isOs3StretchableViewport(view: View): Boolean {
+        if (view.canScrollVertically(1) || view.canScrollVertically(-1)) {
+            return true
+        }
+        if (view !is ViewGroup || view.getChildCount() == 0) {
+            return false
+        }
+        val viewportBottom = view.getHeight() - view.getPaddingBottom()
+        for (i in 0 until view.getChildCount()) {
+            val child = view.getChildAt(i)
+            if (child.getVisibility() == View.VISIBLE
+                && child.getBottom() >= viewportBottom - 1
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun os3CapsuleRectInContent(host: ViewGroup, content: ViewGroup): FloatArray? {
+        val bar = sTabBarRef.get() as? Os3FloatingBar ?: return null
+        if (host.getHeight() <= 0 || content.getHeight() <= 0
+            || bar.getWidth() <= 0 || bar.getHeight() <= 0
+        ) {
+            return null
+        }
+        val dx = host.getLeft() + host.getTranslationX() -
+                content.getLeft() - content.getTranslationX()
+        val dy = host.getTop() + host.getTranslationY() -
+                content.getTop() - content.getTranslationY()
+        return floatArrayOf(dx + bar.getLeft(), dy + bar.getTop(),
+            dx + bar.getRight(), dy + bar.getBottom())
+    }
+
+    private class Os3LinearChildSpec(
+        val view: View,
+        val weight: Float,
+        val baseHeight: Int,
+        val topMargin: Int,
+        val bottomMargin: Int
+    )
+
+    private fun os3VerticalLinearChildExpansion(
+        parent: LinearLayout,
+        child: View,
+        delta: Float
+    ): FloatArray {
+        val specs = ArrayList<Os3LinearChildSpec>(parent.getChildCount())
+        var sumWeight = 0f
+        var baseTotal = parent.getPaddingTop() + parent.getPaddingBottom()
+        for (i in 0 until parent.getChildCount()) {
+            val sibling = parent.getChildAt(i)
+            if (sibling.getVisibility() == View.GONE) {
+                continue
+            }
+            val lp = sibling.getLayoutParams() as? LinearLayout.LayoutParams
+            val weight = if (lp != null && lp.weight > 0f) lp.weight else 0f
+            val baseHeight = when {
+                weight > 0f && lp?.height == 0 -> 0
+                weight > 0f && lp != null && lp.height > 0 -> lp.height
+                else -> sibling.getHeight()
+            }
+            val margins = sibling.getLayoutParams() as? ViewGroup.MarginLayoutParams
+            val topMargin = margins?.topMargin ?: 0
+            val bottomMargin = margins?.bottomMargin ?: 0
+            specs.add(Os3LinearChildSpec(sibling, weight, baseHeight,
+                topMargin, bottomMargin))
+            sumWeight += weight
+            baseTotal += topMargin + baseHeight + bottomMargin
+        }
+        val childSpec = specs.firstOrNull { it.view === child }
+            ?: return floatArrayOf(0f, 0f)
+        if (sumWeight <= 0f) {
+            val lp = child.getLayoutParams()
+            return if (lp != null
+                && lp.height == ViewGroup.LayoutParams.MATCH_PARENT
+            ) {
+                floatArrayOf(delta, delta)
+            } else {
+                floatArrayOf(0f, 0f)
+            }
+        }
+        val explicitWeightSum = parent.getWeightSum()
+        val weightSum = if (explicitWeightSum > 0f) explicitWeightSum else sumWeight
+        val currentHeight = os3SimulateLinearChild(
+            parent, specs, childSpec, parent.getHeight(), baseTotal, weightSum)
+        val futureParentHeight = Math.round(parent.getHeight() + delta)
+        val futureHeight = os3SimulateLinearChild(
+            parent, specs, childSpec, futureParentHeight, baseTotal, weightSum)
+        return floatArrayOf(
+            (futureHeight[0] - currentHeight[0]).toFloat(),
+            (futureHeight[1] - currentHeight[1]).toFloat()
+        )
+    }
+
+    private fun os3SimulateLinearChild(
+        parent: LinearLayout,
+        specs: List<Os3LinearChildSpec>,
+        target: Os3LinearChildSpec,
+        parentHeight: Int,
+        baseTotal: Int,
+        totalWeight: Float
+    ): IntArray {
+        var remainingExcess = parentHeight - baseTotal
+        var remainingWeightSum = totalWeight
+        var placed = parent.getPaddingTop()
+        for (spec in specs) {
+            var height = spec.baseHeight
+            if (spec.weight > 0f && remainingWeightSum > 0f) {
+                val share = (spec.weight * remainingExcess / remainingWeightSum).toInt()
+                height += share
+                remainingExcess -= share
+                remainingWeightSum -= spec.weight
+            }
+            placed += spec.topMargin
+            val bottom = placed + height
+            if (spec === target) {
+                return intArrayOf(height, bottom)
+            }
+            placed = bottom + spec.bottomMargin
+        }
+        return intArrayOf(target.view.getHeight(), target.view.getBottom())
+    }
+
+    private fun os3ExpandedRectInContent(
+        view: View,
+        content: ViewGroup,
+        rect: FloatArray,
+        stableBottom: Float
+    ): FloatArray {
+        val currentBottom = maxOf(0, content.getHeight()
+                - content.getPaddingBottom()).toFloat()
+        val totalDelta = stableBottom - currentBottom
+        if (totalDelta <= 0f) {
+            return rect
+        }
+        val path = ArrayList<View>()
+        var current: View? = view
+        while (current != null && current !== content) {
+            path.add(current)
+            current = current.getParent() as? View
+        }
+        if (current !== content) {
+            return rect
+        }
+        path.reverse()
+        var delta = totalDelta
+        var parentTopShift = 0f
+        var viewTopShift = 0f
+        var viewBottomShift = 0f
+        for (child in path) {
+            val parent = child.getParent() as? ViewGroup ?: return rect
+            val lp = child.getLayoutParams() ?: return rect
+            var heightDelta = 0f
+            var bottomLocalShift = 0f
+            if (parent is LinearLayout
+                && parent.getOrientation() == LinearLayout.VERTICAL
+            ) {
+                val linear = os3VerticalLinearChildExpansion(parent, child, delta)
+                heightDelta = linear[0]
+                bottomLocalShift = linear[1]
+            } else if (parent is FrameLayout) {
+                if (lp.height == ViewGroup.LayoutParams.MATCH_PARENT) {
+                    heightDelta = delta
+                    bottomLocalShift = delta
+                } else {
+                    val rawGravity = (lp as? FrameLayout.LayoutParams)?.gravity
+                            ?: Gravity.TOP
+                    val gravity = if (rawGravity == -1) Gravity.TOP else rawGravity
+                    bottomLocalShift = when (gravity and Gravity.VERTICAL_GRAVITY_MASK) {
+                        Gravity.BOTTOM -> delta
+                        Gravity.CENTER_VERTICAL -> delta / 2f
+                        else -> 0f
+                    }
+                }
+            } else if (parent is RelativeLayout) {
+                if (lp.height == ViewGroup.LayoutParams.MATCH_PARENT) {
+                    heightDelta = delta
+                    bottomLocalShift = delta
+                } else {
+                    val rules = (lp as? RelativeLayout.LayoutParams)?.getRules()
+                    bottomLocalShift = when {
+                        rules != null && (rules[RelativeLayout.ALIGN_PARENT_BOTTOM] != 0
+                                || rules[RelativeLayout.ALIGN_BOTTOM] != 0) -> delta
+                        rules != null && (rules[RelativeLayout.CENTER_VERTICAL] != 0
+                                || rules[RelativeLayout.CENTER_IN_PARENT] != 0) ->
+                            delta / 2f
+                        else -> 0f
+                    }
+                }
+            } else if (lp.height == ViewGroup.LayoutParams.MATCH_PARENT) {
+                heightDelta = delta
+                bottomLocalShift = delta
+            }
+            val absBottomShift = parentTopShift + bottomLocalShift
+            val absTopShift = absBottomShift - heightDelta
+            viewTopShift = absTopShift
+            viewBottomShift = absBottomShift
+            parentTopShift = absTopShift
+            delta = heightDelta
+        }
+        return floatArrayOf(rect[0], rect[1] + viewTopShift,
+            rect[2], rect[3] + viewBottomShift)
+    }
+
+    private fun hasOs3BlockingFixedInteraction(
+        content: ViewGroup,
+        capsuleRect: FloatArray,
+        stableBottom: Float,
+        candidates: List<View>
+    ): Boolean {
+        val stack = java.util.ArrayDeque<View>()
+        stack.add(content)
+        while (stack.isNotEmpty()) {
+            val v = stack.removeLast()
+            if (v !== content && isOs3VerticalScrollableContent(v)) {
+                continue
+            }
+            if (v !== content && (v.isClickable || v.isLongClickable)
+                && !os3IsAncestorOfAny(v, candidates)
+            ) {
+                val rect = os3VisibleRectInContent(v, content) ?: continue
+                val expanded = os3ExpandedRectInContent(
+                    v, content, rect, stableBottom)
+                if (expanded[2] > capsuleRect[0] && expanded[0] < capsuleRect[2]
+                    && expanded[3] > capsuleRect[1] && expanded[1] < capsuleRect[3]
+                ) {
+                    return true
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in v.getChildCount() - 1 downTo 0) {
+                    val child = v.getChildAt(i)
+                    if (child != null) {
+                        stack.add(child)
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun os3IsAncestorOfAny(view: View, candidates: List<View>): Boolean {
+        for (target in candidates) {
+            var parent = target.getParent() as? View
+            while (parent != null) {
+                if (parent === view) {
+                    return true
+                }
+                parent = parent.getParent() as? View
+            }
+        }
+        return false
+    }
+
+    private fun os3VisibleRectInContent(
+        view: View,
+        content: ViewGroup
+    ): FloatArray? {
+        var current: View? = view
+        while (current != null && current !== content) {
+            if (current.getVisibility() != View.VISIBLE || current.getAlpha() <= 0f) {
+                return null
+            }
+            current = current.getParent() as? View
+        }
+        if (current !== content) {
+            return null
+        }
+        var ancestor: View? = content
+        while (ancestor != null) {
+            if (ancestor.getVisibility() != View.VISIBLE || ancestor.getAlpha() <= 0f) {
+                return null
+            }
+            ancestor = ancestor.getParent() as? View
+        }
+        val width = view.getWidth()
+        val height = view.getHeight()
+        if (width <= 0 || height <= 0) {
+            return null
+        }
+        var left = view.getLeft().toFloat() + view.getTranslationX()
+        var top = view.getTop().toFloat() + view.getTranslationY()
+        var right = left + width
+        var bottom = top + height
+        var parent: View? = view.getParent() as? View
+        while (parent != null) {
+            left -= parent.getScrollX()
+            right -= parent.getScrollX()
+            top -= parent.getScrollY()
+            bottom -= parent.getScrollY()
+            val clipLeft = if (parent === content) parent.getPaddingLeft().toFloat() else 0f
+            val clipTop = if (parent === content) parent.getPaddingTop().toFloat() else 0f
+            val clipRight = parent.getWidth().toFloat() -
+                    (if (parent === content) parent.getPaddingRight().toFloat() else 0f)
+            val clipBottom = parent.getHeight().toFloat() -
+                    (if (parent === content) parent.getPaddingBottom().toFloat() else 0f)
+            left = maxOf(left, clipLeft)
+            top = maxOf(top, clipTop)
+            right = minOf(right, clipRight)
+            bottom = minOf(bottom, clipBottom)
+            if (left >= right || top >= bottom) {
+                return null
+            }
+            if (parent === content) {
+                break
+            }
+            left += parent.getLeft() + parent.getTranslationX()
+            right += parent.getLeft() + parent.getTranslationX()
+            top += parent.getTop() + parent.getTranslationY()
+            bottom += parent.getTop() + parent.getTranslationY()
+            parent = parent.getParent() as? View
+        }
+        if (parent !== content) {
+            return null
+        }
+        return floatArrayOf(left, top, right, bottom)
+    }
+
+    private fun applyInsetToTarget(contentSnap: ContentSnapshot, v: View, inset: Int) {
+        val group = v as? ViewGroup
+        val existing = contentSnap.insetStates[v]
+        val state: InsetState = if (existing != null) {
+            existing
+        } else {
+            val base = v.getPaddingBottom()
+            // 统一基线语义：宿主 padding 与所需遮挡量取较大值，不重复叠加。
+            val created = InsetState(base,
+                group?.getClipToPadding() ?: false)
+            val listener = object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(view: View) {
+                }
+
+                override fun onViewDetachedFromWindow(view: View) {
+                    restoreInsetValues(view, created)
+                }
+            }
+            created.detachListener = listener
+            v.addOnAttachStateChangeListener(listener)
+            contentSnap.insetStates[v] = created
+            created
+        }
+        val current = v.getPaddingBottom()
+        if (!state.ownsPadding || current != state.lastWrittenPaddingBottom) {
+            // 宿主/其它来源写入了新的值：视为新基线并释放归属，不按增减推断来源。
+            state.ownsPadding = false
+            state.hostBaselinePaddingBottom = current
+        }
+        val required = maxOf(state.hostBaselinePaddingBottom, inset)
+        if (required != current) {
+            setRelativeBottomPadding(v, required)
+            state.ownsPadding = true
+            state.lastWrittenPaddingBottom = required
+        } else if (state.ownsPadding) {
+            state.lastWrittenPaddingBottom = required
+        }
+        if (group != null && !state.clipApplied) {
+            if (state.originalClipToPadding && group.getClipToPadding()) {
+                group.setClipToPadding(false)
+                state.clipApplied = true
+                state.lastWrittenClipToPadding = false
+            }
+        }
+    }
+
+    private fun setRelativeBottomPadding(view: View, bottom: Int) {
+        if (view.isPaddingRelative()) {
+            view.setPaddingRelative(view.getPaddingStart(), view.getPaddingTop(),
+                view.getPaddingEnd(), bottom)
+        } else {
+            view.setPadding(view.getPaddingLeft(), view.getPaddingTop(),
+                view.getPaddingRight(), bottom)
+        }
+    }
+
+    private fun restoreInsetValues(v: View, state: InsetState): Boolean {
+        var ok = true
+        try {
+            if (state.ownsPadding
+                && v.getPaddingBottom() == state.lastWrittenPaddingBottom
+                && v.getPaddingBottom() != state.hostBaselinePaddingBottom
+            ) {
+                setRelativeBottomPadding(v, state.hostBaselinePaddingBottom)
+            }
+            state.ownsPadding = false
+            val group = v as? ViewGroup
+            if (state.clipApplied && group != null
+                && group.getClipToPadding() == state.lastWrittenClipToPadding
+            ) {
+                group.setClipToPadding(state.originalClipToPadding)
+            }
+            state.clipApplied = false
+            state.lastWrittenClipToPadding = state.originalClipToPadding
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("restore os3 content inset failed", t)
+            ok = false
+        }
+        return ok
+    }
+
+    private fun releaseInsetState(
+        contentSnap: ContentSnapshot,
+        v: View,
+        state: InsetState
+    ): Boolean {
+        if (!restoreInsetValues(v, state)) {
+            return false
+        }
+        state.detachListener?.let { v.removeOnAttachStateChangeListener(it) }
+        state.detachListener = null
+        contentSnap.insetStates.remove(v)
+        return true
+    }
+
+    private fun discardContentInsets(contentSnap: ContentSnapshot?) {
+        if (contentSnap == null) {
+            return
+        }
+        for (v in ArrayList<View>(contentSnap.insetStates.keys)) {
+            val state = contentSnap.insetStates[v] ?: continue
+            restoreInsetValues(v, state)
+            state.detachListener?.let { v.removeOnAttachStateChangeListener(it) }
+            state.detachListener = null
+        }
+        contentSnap.insetStates.clear()
+    }
+
+    private fun restoreContentInsets(contentSnap: ContentSnapshot): Boolean {
+        var ok = true
+        for (v in ArrayList<View>(contentSnap.insetStates.keys)) {
+            val state = contentSnap.insetStates[v] ?: continue
+            if (!releaseInsetState(contentSnap, v, state)) {
+                ok = false
+            }
+        }
+        return ok
+    }
+
+    private fun isOs3VerticalScrollableContent(view: View): Boolean {
+        var recycler = false
+        var cls: Class<*>? = view.javaClass
+        while (cls != null && cls != View::class.java && cls != ViewGroup::class.java) {
+            when (cls.name) {
+                "androidx.core.widget.NestedScrollView",
+                "android.widget.ScrollView",
+                "android.widget.ListView",
+                "android.widget.GridView",
+                "android.widget.AbsListView" -> return true
+                "androidx.recyclerview.widget.RecyclerView" -> recycler = true
+            }
+            cls = cls.superclass
+        }
+        return recycler && isVerticalRecyclerView(view)
+    }
+
+    private fun isVerticalRecyclerView(view: View): Boolean {
+        try {
+            val getManager = findOs3RecyclerGetManagerMethod(view.javaClass)
+                ?: return fallbackRecyclerVertical(view)
+            val manager = getManager.invoke(view) ?: return fallbackRecyclerVertical(view)
+            val canScroll = findOs3RecyclerCanScrollMethod(manager.javaClass)
+                ?: return fallbackRecyclerVertical(view)
+            val result = canScroll.invoke(manager) as? Boolean
+            if (result != null) {
+                return result
+            }
+        } catch (ignored: Throwable) {
+        }
+        return fallbackRecyclerVertical(view)
+    }
+
+    private fun fallbackRecyclerVertical(view: View): Boolean =
+        view.canScrollVertically(1) || view.canScrollVertically(-1)
+
+    private fun findOs3RecyclerGetManagerMethod(cls: Class<*>): Method? {
+        val cached = sOs3RecyclerGetManagerMethod[cls]
+        if (cached != null) {
+            return if (cached === sOs3MethodMissing) null else cached as? Method
+        }
+        val found = try {
+            cls.methods.firstOrNull {
+                it.name == "getLayoutManager" && it.parameterTypes.isEmpty()
+            }
+        } catch (ignored: Throwable) {
+            null
+        }
+        if (found != null) {
+            try {
+                found.isAccessible = true
+            } catch (ignored: Throwable) {
+            }
+        }
+        sOs3RecyclerGetManagerMethod[cls] = found ?: sOs3MethodMissing
+        return found
+    }
+
+    private fun findOs3RecyclerCanScrollMethod(cls: Class<*>): Method? {
+        val cached = sOs3RecyclerCanScrollMethod[cls]
+        if (cached != null) {
+            return if (cached === sOs3MethodMissing) null else cached as? Method
+        }
+        val found = try {
+            cls.methods.firstOrNull {
+                it.name == "canScrollVertically" && it.parameterTypes.isEmpty()
+            }
+        } catch (ignored: Throwable) {
+            null
+        }
+        if (found != null) {
+            try {
+                found.isAccessible = true
+            } catch (ignored: Throwable) {
+            }
+        }
+        sOs3RecyclerCanScrollMethod[cls] = found ?: sOs3MethodMissing
+        return found
     }
 
     private fun installOs3InsetsSync(host: ViewGroup) {
@@ -4369,6 +5089,14 @@ object LiquidGlassInstaller {
 
     private val sVisibleButtons: MutableList<RadioButton?> =
         ArrayList()
+
+    private val sOs3RecyclerGetManagerMethod: MutableMap<Class<*>, Any> =
+        java.util.concurrent.ConcurrentHashMap()
+
+    private val sOs3RecyclerCanScrollMethod: MutableMap<Class<*>, Any> =
+        java.util.concurrent.ConcurrentHashMap()
+
+    private val sOs3MethodMissing = Any()
 
     @Volatile
     private var sSyncing = false

@@ -23,6 +23,7 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -37,10 +38,12 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.TextView;
 
 import com.better.heybox.App;
 import com.better.heybox.HeyboxPrefs;
 import com.better.heybox.liquidglass.os3.Os3FloatingBar;
+import com.better.heybox.liquidglass.os3.Os3FloatingColors;
 import com.better.heybox.liquidglass.os3.Os3FloatingMetrics;
 import com.example.liquidglass.LiquidGlassTabBar;
 
@@ -302,6 +305,9 @@ public class Os3InstallerTest {
         assertSame(secondCallback, secondIcon.getCallback());
         assertNull(firstIcon.getColorFilter());
         assertNull(secondIcon.getColorFilter());
+        bar.refreshTheme();
+        assertNull(firstIcon.getColorFilter());
+        assertNull(secondIcon.getColorFilter());
     }
 
     @Test
@@ -512,6 +518,7 @@ public class Os3InstallerTest {
         int midSize = Math.round(48f * density);
         View midTab = new FixedSizeView(activity, midSize, midSize);
         midTab.setBackgroundColor(Color.RED);
+        Drawable midTabBackground = midTab.getBackground();
         AtomicInteger publishClicks = new AtomicInteger(0);
         AtomicInteger publishLongClicks = new AtomicInteger(0);
         midTab.setOnClickListener(v -> publishClicks.incrementAndGet());
@@ -650,6 +657,10 @@ public class Os3InstallerTest {
         assertTrue(bar.tabViewAt(2).isSelected());
         assertFalse(center.isSelected());
         assertFalse(midTab.isSelected());
+        bar.refreshTheme();
+        assertSame(midTabBackground, midTab.getBackground());
+        assertEquals(Color.RED,
+                ((ColorDrawable) midTab.getBackground()).getColor());
 
         // 点击/长按中的 looper.idle 会让窗口按实际屏宽重新布局，隐藏前恢复受控宽度。
         host.measure(widthSpec, heightSpec);
@@ -1061,6 +1072,108 @@ public class Os3InstallerTest {
             appInfo.flags = originalFlags;
             appInfoApp.flags = originalAppFlags;
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void os3HostSelectionAndRejectionKeepPaletteSync() throws Exception {
+        Activity activity = newActivity();
+        RadioGroup radio = new RadioGroup(activity);
+        RadioButton first = new RadioButton(activity);
+        first.setId(ID_FIRST);
+        first.setText("首页");
+        GradientDrawable firstIcon = new GradientDrawable();
+        firstIcon.setColor(Color.BLUE);
+        firstIcon.setSize(24, 24);
+        first.setCompoundDrawablesWithIntrinsicBounds(null, firstIcon, null, null);
+        RadioButton second = new RadioButton(activity);
+        second.setId(ID_SECOND);
+        second.setText("我的");
+        GradientDrawable secondIcon = new GradientDrawable();
+        secondIcon.setColor(Color.GREEN);
+        secondIcon.setSize(24, 24);
+        second.setCompoundDrawablesWithIntrinsicBounds(null, secondIcon, null, null);
+        radio.addView(first);
+        radio.addView(second);
+        radio.check(ID_FIRST);
+        java.util.concurrent.atomic.AtomicBoolean reject =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        radio.setOnCheckedChangeListener((group, checkedId) -> {
+            if (reject.get() && checkedId == ID_SECOND
+                    && group.getCheckedRadioButtonId() == ID_SECOND) {
+                group.check(ID_FIRST);
+            }
+        });
+
+        FrameLayout host = new FrameLayout(activity);
+        Os3FloatingBar bar = new Os3FloatingBar(activity);
+        host.addView(bar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        activity.setContentView(host);
+
+        useOs3Mode();
+        setInstallerField("sRadioBarRef", new WeakReference<>(radio));
+        setInstallerField("sHostRef", host);
+        setInstallerField("sTabBarRef", new WeakReference<>(bar));
+        setInstallerField("sCenterRefStatic", null);
+        setInstallerField("sMidTabRef", new WeakReference<View>(null));
+        setInstallerField("sBuildSig", "");
+        setInstallerField("sSearchTabIndex", -1);
+        setInstallerField("sLastTabs", -1);
+        setInstallerField("sStableTabs", -1);
+        setInstallerField("sDensity", activity.getResources().getDisplayMetrics().density);
+        setInstallerField("sPlusHidden", false);
+        ((List<?>) getInstallerField("sVisibleButtons")).clear();
+        ((List<?>) getInstallerField("sAppliedOrder")).clear();
+
+        assertTrue((Boolean) invokePrivate("rebuildTabBar",
+                new Class<?>[]{View.class}, bar));
+        bar.setOnTabSelectedListener(index -> invokePrivate("handleTabSelected",
+                new Class<?>[]{View.class, int.class}, bar, index));
+        invokePrivate("setupTabSelectionSync",
+                new Class<?>[]{RadioGroup.class, View.class}, radio, bar);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        float density = activity.getResources().getDisplayMetrics().density;
+        int widthPx = Math.round(800f * density);
+        host.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(Math.round(300f * density),
+                        View.MeasureSpec.AT_MOST));
+        host.layout(0, 0, widthPx, host.getMeasuredHeight());
+        invokePrivate("layoutOs3Bar",
+                new Class<?>[]{ViewGroup.class, Os3FloatingBar.class, View.class},
+                host, bar, null);
+        host.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(Math.round(300f * density),
+                        View.MeasureSpec.AT_MOST));
+        host.layout(0, 0, widthPx, host.getMeasuredHeight());
+
+        Os3FloatingColors colors = Os3FloatingColors.resolve(activity);
+        assertOs3TabColors(bar, 0, colors.getActiveContentColor(),
+                colors.getContentColor());
+
+        invokePrivate("handleTabSelected",
+                new Class<?>[]{View.class, int.class}, bar, 1);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+        assertEquals(ID_FIRST, radio.getCheckedRadioButtonId());
+        assertEquals(0, bar.getSelectedIndex());
+        assertOs3TabColors(bar, 0, colors.getActiveContentColor(),
+                colors.getContentColor());
+
+        reject.set(false);
+        invokePrivate("handleTabSelected",
+                new Class<?>[]{View.class, int.class}, bar, 1);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+        assertEquals(ID_SECOND, radio.getCheckedRadioButtonId());
+        assertEquals(1, bar.getSelectedIndex());
+        assertOs3TabColors(bar, 1, colors.getActiveContentColor(),
+                colors.getContentColor());
+
+        radio.check(ID_FIRST);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L, TimeUnit.MILLISECONDS);
+        assertEquals(0, bar.getSelectedIndex());
+        assertOs3TabColors(bar, 0, colors.getActiveContentColor(),
+                colors.getContentColor());
     }
 
     @Test
@@ -1491,6 +1604,21 @@ public class Os3InstallerTest {
                 props, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         host.dispatchTouchEvent(event);
         event.recycle();
+    }
+
+    private static void assertOs3TabColors(Os3FloatingBar bar, int selected,
+                                           int activeColor, int normalColor) {
+        for (int i = 0; i < bar.getTabCount(); i++) {
+            LinearLayout tab = (LinearLayout) bar.tabViewAt(i);
+            ImageView icon = (ImageView) tab.getChildAt(0);
+            TextView label = (TextView) tab.getChildAt(1);
+            int expected = i == selected ? activeColor : normalColor;
+            assertEquals("label " + i, expected, label.getCurrentTextColor());
+            assertNotNull("icon tint " + i, icon.getImageTintList());
+            assertEquals("icon " + i, expected,
+                    icon.getImageTintList().getDefaultColor());
+            assertEquals(i == selected, tab.isSelected());
+        }
     }
 
     private static void assertIndicatorAtTab(Os3FloatingBar bar, int index)

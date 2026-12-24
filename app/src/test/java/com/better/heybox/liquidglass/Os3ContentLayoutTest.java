@@ -1,0 +1,1833 @@
+package com.better.heybox.liquidglass;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+
+import android.app.Activity;
+import android.app.Application;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.DisplayMetrics;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.RelativeLayout;
+import android.widget.ScrollView;
+
+import com.better.heybox.App;
+import com.better.heybox.HeyboxPrefs;
+import com.better.heybox.liquidglass.os3.Os3FloatingBar;
+import com.better.heybox.liquidglass.os3.Os3FloatingMetrics;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
+import org.robolectric.annotation.Config;
+
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34, application = Application.class,
+        shadows = {FakeIdResourcesShadow.class})
+public class Os3ContentLayoutTest {
+
+    private static final Class<?> INSTALLER_CLASS = LiquidGlassInstaller.class;
+    private static final Object INSTALLER = singleton(INSTALLER_CLASS);
+    private static final int ID_FIRST = 0x1001;
+    private static final int ID_SECOND = 0x1002;
+
+    private final List<ActivityController<Activity>> controllers = new ArrayList<>();
+
+    @Before
+    public void setUp() {
+        resetPrefs();
+        resetInstallerState();
+    }
+
+    @After
+    public void tearDown() {
+        for (ActivityController<Activity> controller : controllers) {
+            try {
+                controller.pause().stop().destroy();
+            } catch (Throwable ignored) {
+            }
+        }
+        controllers.clear();
+        resetInstallerState();
+    }
+
+    @Test
+    public void os3ContentExtendsBehindCapsuleWithBottomInsetAndRestores() throws Exception {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        TrackingScrollView scroll = fixture.scroll;
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        float density = root.getResources().getDisplayMetrics().density;
+        int side = (int) Math.ceil(Os3FloatingMetrics.SIDE_MARGIN_DP * density);
+        int gap = Math.round(Os3FloatingMetrics.NAV_GAP_DP * density);
+
+        assertNotNull(host);
+        assertNull("OS3 宿主不得铺背景", host.getBackground());
+        assertNull("OS3 胶囊外不得有整条遮罩", host.getForeground());
+        assertEquals(root.getWidth(), host.getWidth());
+        assertEquals(root.getHeight(), host.getBottom());
+        assertEquals(root.getHeight(), content.getBottom());
+        assertEquals("内容应延伸至胶囊与底部栏后方",
+                root.getHeight(), content.getHeight() - content.getTop());
+
+        assertNotNull(bar);
+        assertTrue("胶囊左侧至少 12dp", bar.getLeft() >= side);
+        assertTrue("胶囊右侧至少 12dp",
+                bar.getRight() <= root.getWidth() - side);
+        assertTrue("发布键隐藏时胶囊仍与宿主同高",
+                bar.getHeight() == Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density));
+        assertEquals(0, bar.getTop());
+        assertTrue("底距至少 12dp", host.getPaddingBottom() >= gap);
+        assertEquals("胶囊位于宿主顶部，底部保留避让",
+                host.getBottom() - (host.getTop() + bar.getBottom()),
+                host.getPaddingBottom());
+
+        int expectedInset = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density)
+                + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals(expectedInset, scroll.getPaddingBottom());
+        assertFalse("滚动内容需穿底显示", scroll.getClipToPadding());
+        assertTrue("内容滚动容器应可纵向滚动", scroll.canScrollVertically(1));
+        assertTrue(scroll.getChildAt(0).getHeight() > scroll.getHeight());
+        assertEquals("末项滚到底时应停在胶囊上方",
+                host.getTop() + bar.getTop(),
+                scroll.getHeight() - scroll.getPaddingBottom());
+        assertTrue("底部避让包含导航栏未避让高度与 12dp 语义",
+                scroll.getPaddingBottom() - Math.round(
+                        Os3FloatingMetrics.BAR_HEIGHT_DP * density) >= gap);
+
+        // 实际滚动到底（以列表高度与视口高度计算最大距离，避免整数溢出），末项底部应停在胶囊上沿。
+        ViewGroup list = (ViewGroup) scroll.getChildAt(0);
+        int maxScroll = list.getHeight() + scroll.getPaddingTop()
+                + scroll.getPaddingBottom() - scroll.getHeight();
+        assertTrue("内容应可纵向滚动", maxScroll > 0);
+        scroll.scrollTo(0, maxScroll);
+        assertEquals("应滚动到最大可滚动距离", maxScroll, scroll.getScrollY());
+        View lastItem = list.getChildAt(list.getChildCount() - 1);
+        int lastBottom = topInRoot(lastItem, root) + lastItem.getHeight();
+        int capsuleTop = host.getTop() + bar.getTop();
+        assertEquals("末项实际滚到底应停在胶囊上方",
+                (double) capsuleTop, (double) lastBottom, 1.0);
+
+        int paddingBefore = scroll.getPaddingBottom();
+        LiquidGlassInstaller.refreshGlass();
+        LiquidGlassInstaller.refreshGlass();
+        layoutRoot(root);
+        assertEquals("重复刷新不得叠加 inset", paddingBefore, scroll.getPaddingBottom());
+        assertEquals(expectedInset, scroll.getPaddingBottom());
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(root);
+
+        assertNull(getInstallerField("sSnapshot"));
+        assertNull("卸载后宿主应移除", host.getParent());
+        assertEquals(2, root.getChildCount());
+        assertSame(content, root.getChildAt(0));
+        assertSame(fixture.bar, root.getChildAt(1));
+        RelativeLayout.LayoutParams restored =
+                (RelativeLayout.LayoutParams) content.getLayoutParams();
+        assertEquals(FakeIdResourcesShadow.ID_BAR,
+                restored.getRules()[RelativeLayout.ABOVE]);
+        assertEquals(0, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+    }
+
+    @Test
+    public void transparentHostAreaPassesClicksAndScrollsToContent() {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+
+        RelativeLayout root = fixture.root;
+        ViewGroup host = fixture.host;
+        Os3FloatingBar bar = fixture.os3Bar;
+        TrackingScrollView scroll = fixture.scroll;
+        RadioGroup radio = fixture.bar;
+        int checkedBefore = radio.getCheckedRadioButtonId();
+        int selectedBefore = bar.getSelectedIndex();
+
+        float x = host.getLeft() + Math.max(1f, bar.getLeft() / 2f);
+        float y = host.getTop() + bar.getTop() + bar.getHeight() / 2f;
+        assertTrue("透明点击点应位于宿主内、胶囊外",
+                x >= host.getLeft() && x < host.getLeft() + bar.getLeft());
+        dispatchTap(root, x, y);
+        assertEquals("透明区域点击应落到下方内容", 1, fixture.clicks.get());
+        assertEquals("透明点击不得误切页", checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+        assertTrue(scroll.actionSeen(MotionEvent.ACTION_DOWN));
+        assertTrue(scroll.actionSeen(MotionEvent.ACTION_UP));
+
+        // 底部透明避让区同样放行。
+        float bottomX = host.getLeft() + host.getPaddingLeft()
+                + Math.max(1f, bar.getLeft() / 2f);
+        float bottomY = host.getBottom() - Math.max(1f, host.getPaddingBottom() / 2f);
+        dispatchTap(root, bottomX, bottomY);
+        assertEquals(2, fixture.clicks.get());
+
+        // 从透明区域发起的纵向滑动应由真实内容滚动视图接收；两次递进位移避免首 MOVE 拦截后无位移。
+        long downTime = SystemClock.uptimeMillis();
+        float step = Math.max(40f, ViewConfiguration.get(root.getContext())
+                .getScaledTouchSlop() * 2f);
+        float moveY1 = y - step;
+        float moveY2 = moveY1 - step;
+        dispatchMotion(root, downTime, downTime, MotionEvent.ACTION_DOWN, x, y);
+        dispatchMotion(root, downTime, downTime + 16L, MotionEvent.ACTION_MOVE, x, moveY1);
+        dispatchMotion(root, downTime, downTime + 32L, MotionEvent.ACTION_MOVE, x, moveY2);
+        assertTrue("UP 前内容应已发生滚动", scroll.getScrollY() > 0);
+        dispatchMotion(root, downTime, downTime + 48L, MotionEvent.ACTION_UP, x, moveY2);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertTrue("透明区域滑动手势应落到内容滚动视图",
+                scroll.actionSeen(MotionEvent.ACTION_MOVE));
+        assertTrue("内容应实际发生滚动", scroll.getScrollY() > 0);
+        assertEquals(checkedBefore, radio.getCheckedRadioButtonId());
+        assertEquals(selectedBefore, bar.getSelectedIndex());
+
+        // 胶囊本体仍正常响应切页。
+        View secondTab = bar.tabViewAt(1);
+        float tabX = host.getLeft() + bar.getLeft() + secondTab.getLeft()
+                + secondTab.getWidth() / 2f;
+        float tabY = host.getTop() + bar.getTop() + secondTab.getTop()
+                + secondTab.getHeight() / 2f;
+        dispatchTap(root, tabX, tabY);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals(ID_SECOND, radio.getCheckedRadioButtonId());
+        assertEquals(1, bar.getSelectedIndex());
+    }
+
+    @Test
+    public void os3SwitchToClassicMiuixRestoresContentRuleAndScrollInsets() throws Exception {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+        ViewGroup oldHost = fixture.host;
+        RelativeLayout root = fixture.root;
+
+        HeyboxPrefs.setBoolean(App.KEY_GLASS_OS3_FLOATING_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassStyle(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(root);
+        root.getViewTreeObserver().dispatchOnGlobalLayout();
+        layoutRoot(root);
+
+        ViewGroup newHost = findHost(root);
+        assertNotNull("切回经典 MIUIX 后应安装新的非 OS3 宿主", newHost);
+        assertNotSame("OS3 宿主应已移除", oldHost, newHost);
+        assertNull(oldHost.getParent());
+        assertEquals(0, fixture.scroll.getPaddingBottom());
+        assertTrue(fixture.scroll.getClipToPadding());
+        RelativeLayout.LayoutParams contentLp =
+                (RelativeLayout.LayoutParams) fixture.content.getLayoutParams();
+        assertEquals("经典 MIUIX 内容重新约束在新宿主上方",
+                newHost.getId(), contentLp.getRules()[RelativeLayout.ABOVE]);
+    }
+
+    @Test
+    public void os3InstallRollbackRestoresContentRuleAndScrollInsets() throws Exception {
+        Fixture fixture = createFixture(true);
+        RelativeLayout.LayoutParams original =
+                (RelativeLayout.LayoutParams) fixture.content.getLayoutParams();
+        assertEquals(FakeIdResourcesShadow.ID_BAR,
+                original.getRules()[RelativeLayout.ABOVE]);
+        assertEquals(0, fixture.scroll.getPaddingBottom());
+        assertTrue(fixture.scroll.getClipToPadding());
+
+        useOs3Mode();
+        LiquidGlassInstaller.scheduleInstall(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(500L,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        layoutRoot(fixture.root);
+
+        FailOnOs3RuleContent failed = (FailOnOs3RuleContent) fixture.content;
+        assertTrue("注入的约束故障应实际触发", failed.wasTriggered());
+        assertEquals("异常发生时 ABOVE 已为 0", 0, failed.triggeredAboveRule());
+        assertTrue("异常发生时补偿已生效", failed.triggeredScrollPadding() > 0);
+        assertFalse("异常发生时 clipToPadding 已调整",
+                failed.triggeredScrollClipToPadding());
+        assertNull("安装失败应清理快照", getInstallerField("sSnapshot"));
+        assertNull("安装失败应移除宿主", findHost(fixture.root));
+        assertEquals(2, fixture.root.getChildCount());
+        assertSame(fixture.content, fixture.root.getChildAt(0));
+        assertSame(fixture.bar, fixture.root.getChildAt(1));
+        RelativeLayout.LayoutParams restored =
+                (RelativeLayout.LayoutParams) fixture.content.getLayoutParams();
+        assertEquals(FakeIdResourcesShadow.ID_BAR,
+                restored.getRules()[RelativeLayout.ABOVE]);
+        assertEquals(0, fixture.scroll.getPaddingBottom());
+        assertTrue(fixture.scroll.getClipToPadding());
+    }
+
+    @Test
+    public void os3WithoutSafeVerticalTargetKeepsContentAboveHost() {
+        Fixture fixture = createFixture(false);
+        fixture.content.removeView(fixture.scroll);
+        fixture.content.addView(new View(fixture.activity), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(fixture.root);
+
+        installAndLayout(fixture);
+
+        ViewGroup host = fixture.host;
+        RelativeLayout.LayoutParams lp =
+                (RelativeLayout.LayoutParams) fixture.content.getLayoutParams();
+        assertTrue(host.getId() != 0);
+        assertEquals("无安全主纵向视口时保留原有 ABOVE 约束",
+                host.getId(), lp.getRules()[RelativeLayout.ABOVE]);
+    }
+
+    @Test
+    public void os3MainVerticalViewportFindsNestedVerticalListNotHorizontal() {
+        Fixture fixture = createFixture(false);
+        fixture.content.removeView(fixture.scroll);
+        HorizontalScrollView horizontal = new HorizontalScrollView(fixture.activity);
+        horizontal.setFillViewport(true);
+        FrameLayout page = new FrameLayout(fixture.activity);
+        ScrollView vertical = new ScrollView(fixture.activity);
+        vertical.setClipToPadding(true);
+        vertical.setFillViewport(true);
+        int tall = Math.max(200, fixture.root.getHeight() * 2);
+        FrameLayout nested = new FrameLayout(fixture.activity);
+        ScrollView nestedVertical = new ScrollView(fixture.activity);
+        nestedVertical.setClipToPadding(true);
+        nested.addView(nestedVertical, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        page.addView(nested, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, tall));
+        vertical.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        horizontal.addView(vertical, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        fixture.content.addView(horizontal, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(fixture.root);
+        assertTrue(horizontal.getWidth() > 0 && horizontal.getHeight() > 0);
+        assertTrue("横向容器子项应有实际宽度", vertical.getWidth() > 0);
+        assertTrue("主纵向视口应有实际尺寸", vertical.getHeight() > 0);
+        assertNotNull(vertical.getChildAt(0));
+        assertTrue(vertical.getChildAt(0).getWidth() > 0);
+        assertTrue(vertical.getChildAt(0).getHeight() > 0);
+        assertTrue("主纵向视口应实际可滚动", vertical.canScrollVertically(1));
+
+        installAndLayout(fixture);
+
+        float density = fixture.root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + fixture.host.getPaddingBottom()
+                - fixture.content.getPaddingBottom();
+        assertEquals("应命中主纵向视口", inset, vertical.getPaddingBottom());
+        assertFalse(vertical.getClipToPadding());
+        assertEquals("横向滚动容器不应被误补偿", 0, horizontal.getPaddingBottom());
+        assertTrue(horizontal.getClipToPadding());
+        assertEquals("主纵向视口内部嵌套滚动容器不应被误补偿",
+                0, nestedVertical.getPaddingBottom());
+        assertTrue(nestedVertical.getClipToPadding());
+    }
+
+    @Test
+    public void os3ContentInsetPreservesRelativePaddingAndHostUpdate() {
+        Fixture fixture = createFixture(false);
+        fixture.scroll.setPadding(fixture.scroll.getPaddingLeft(),
+                fixture.scroll.getPaddingTop(),
+                fixture.scroll.getPaddingRight(), 16);
+        layoutRoot(fixture.root);
+        installAndLayout(fixture);
+        float density = fixture.root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + fixture.host.getPaddingBottom()
+                - fixture.content.getPaddingBottom();
+        int expected = Math.max(16, inset);
+        assertEquals("新装按当前 padding 与所需遮挡取安全值", expected,
+                fixture.scroll.getPaddingBottom());
+
+        int hostUpdated = expected + 24;
+        fixture.scroll.setPadding(fixture.scroll.getPaddingLeft(),
+                fixture.scroll.getPaddingTop(),
+                fixture.scroll.getPaddingRight(), hostUpdated);
+        LiquidGlassInstaller.refreshGlass();
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        assertEquals("重扫不得覆盖宿主更新后的 padding",
+                hostUpdated, fixture.scroll.getPaddingBottom());
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("宿主绝对写入值作为新基线，卸载保留宿主值",
+                hostUpdated, fixture.scroll.getPaddingBottom());
+        assertTrue(fixture.scroll.getClipToPadding());
+    }
+
+    @Test
+    public void os3ContentInsetRestoresOnDetachAndDoesNotStackOnReuse() {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+        float density = fixture.root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int expected = capsule + fixture.host.getPaddingBottom()
+                - fixture.content.getPaddingBottom();
+        assertEquals(expected, fixture.scroll.getPaddingBottom());
+        assertFalse(fixture.scroll.getClipToPadding());
+
+        fixture.content.removeView(fixture.scroll);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("离树时应撤销补偿", 0, fixture.scroll.getPaddingBottom());
+        assertTrue(fixture.scroll.getClipToPadding());
+
+        FrameLayout other = new FrameLayout(fixture.activity);
+        other.addView(fixture.scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        assertEquals("复用到别处不残留补偿", 0, fixture.scroll.getPaddingBottom());
+        assertTrue(fixture.scroll.getClipToPadding());
+
+        other.removeView(fixture.scroll);
+        fixture.content.addView(fixture.scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        LiquidGlassInstaller.refreshGlass();
+        layoutRoot(fixture.root);
+        assertEquals("重新进入内容树不得重复叠加", expected,
+                fixture.scroll.getPaddingBottom());
+        assertFalse(fixture.scroll.getClipToPadding());
+    }
+
+    @Test
+    public void roundedCapsuleCornersPassThroughAndTipsHotspotReceives() {
+        ActivityController<Activity> controller =
+                Robolectric.buildActivity(Activity.class).setup();
+        controllers.add(controller);
+        Activity activity = controller.get();
+        float density = activity.getResources().getDisplayMetrics().density;
+        final int[] contentClicks = {0};
+        final int[] tipsClicks = {0};
+        final int[] cornerTipLeftClicks = {0};
+        final int[] cornerTipRightClicks = {0};
+
+        FrameLayout root = new FrameLayout(activity);
+        View content = new View(activity);
+        content.setOnClickListener(v -> contentClicks[0]++);
+        root.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout sampleRoot = new FrameLayout(activity);
+        Os3FloatingBar bar = new Os3FloatingBar(activity);
+        bar.setTabs(java.util.Arrays.asList(
+                new Os3FloatingBar.TabItem("首页", null),
+                new Os3FloatingBar.TabItem("我的", null)));
+        bar.setOnTabSelectedListener(index -> bar.setSelectedIndex(index));
+        LiquidGlassHostLayout host = new LiquidGlassHostLayout(activity, sampleRoot, bar);
+        host.setExternalRendererActive(true);
+
+        int rootWidth = activity.getResources().getDisplayMetrics().widthPixels;
+        int barWidth = Math.round(240f * density);
+        int barHeight = Math.round(64f * density);
+        int barTop = Math.round(20f * density);
+        int barLeft = Math.max(0, (rootWidth - barWidth) / 2);
+        int tipTargetSize = Math.round(30f * density);
+        int cornerTipSize = Math.round(24f * density);
+
+        // 宽透明 tips 容器：仅实际可见/有效子区域为热点；
+        // 上方两角可点提示与胶囊圆角重叠，下方两角为不可点/透明背景。
+        FrameLayout tips = new FrameLayout(activity);
+        View tipTarget = new View(activity);
+        tipTarget.setOnClickListener(v -> tipsClicks[0]++);
+        View cornerTipLeft = new View(activity);
+        cornerTipLeft.setOnClickListener(v -> cornerTipLeftClicks[0]++);
+        View cornerTipRight = new View(activity);
+        cornerTipRight.setOnClickListener(v -> cornerTipRightClicks[0]++);
+        View transparentBottomLeft = new View(activity);
+        View transparentBottomRight = new View(activity);
+        FrameLayout.LayoutParams tipLp = new FrameLayout.LayoutParams(
+                tipTargetSize, tipTargetSize,
+                android.view.Gravity.BOTTOM | android.view.Gravity.END);
+        tipLp.bottomMargin = Math.round(10f * density);
+        tips.addView(tipTarget, tipLp);
+        FrameLayout.LayoutParams cornerLeftLp = new FrameLayout.LayoutParams(
+                cornerTipSize, cornerTipSize,
+                android.view.Gravity.TOP | android.view.Gravity.LEFT);
+        cornerLeftLp.leftMargin = barLeft;
+        cornerLeftLp.topMargin = barTop;
+        tips.addView(cornerTipLeft, cornerLeftLp);
+        FrameLayout.LayoutParams cornerRightLp = new FrameLayout.LayoutParams(
+                cornerTipSize, cornerTipSize,
+                android.view.Gravity.TOP | android.view.Gravity.LEFT);
+        cornerRightLp.leftMargin = barLeft + barWidth - cornerTipSize;
+        cornerRightLp.topMargin = barTop;
+        tips.addView(cornerTipRight, cornerRightLp);
+        FrameLayout.LayoutParams transparentLeftLp = new FrameLayout.LayoutParams(
+                cornerTipSize, cornerTipSize,
+                android.view.Gravity.TOP | android.view.Gravity.LEFT);
+        transparentLeftLp.leftMargin = barLeft;
+        transparentLeftLp.topMargin = barTop + barHeight - cornerTipSize;
+        tips.addView(transparentBottomLeft, transparentLeftLp);
+        FrameLayout.LayoutParams transparentRightLp = new FrameLayout.LayoutParams(
+                cornerTipSize, cornerTipSize,
+                android.view.Gravity.TOP | android.view.Gravity.LEFT);
+        transparentRightLp.leftMargin = barLeft + barWidth - cornerTipSize;
+        transparentRightLp.topMargin = barTop + barHeight - cornerTipSize;
+        tips.addView(transparentBottomRight, transparentRightLp);
+        host.setOs3TipsView(tips);
+
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+                barWidth, barHeight, android.view.Gravity.TOP
+                | android.view.Gravity.CENTER_HORIZONTAL);
+        barLp.topMargin = barTop;
+        host.addView(bar, barLp);
+        host.addView(tips, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        int hostHeight = Math.round(160f * density);
+        FrameLayout.LayoutParams hostLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, hostHeight,
+                android.view.Gravity.BOTTOM);
+        root.addView(host, hostLp);
+
+        activity.setContentView(root);
+        layoutRoot(root);
+        host.animate().cancel();
+        host.setAlpha(1f);
+        host.setScaleX(1f);
+        host.setScaleY(1f);
+
+        float tipsX = host.getLeft() + tips.getLeft() + tipTarget.getLeft()
+                + tipTarget.getWidth() / 2f;
+        float tipsY = host.getTop() + tips.getTop() + tipTarget.getTop()
+                + tipTarget.getHeight() / 2f;
+        dispatchTap(root, tipsX, tipsY);
+        assertEquals("提示层有效热点应可点击", 1, tipsClicks[0]);
+        assertEquals(0, contentClicks[0]);
+        assertEquals(0, bar.getSelectedIndex());
+
+        // 胶囊左上/右上圆角外与可点 tips 热点重叠：按圆角判定不命中胶囊，
+        // 由有效 tips 热点接收（胶囊 elevation 高于 tips 时也需拒收）。
+        float overlapCornerLeftX = host.getLeft() + bar.getLeft() + 1f;
+        float overlapCornerLeftY = host.getTop() + bar.getTop() + 1f;
+        dispatchTap(root, overlapCornerLeftX, overlapCornerLeftY);
+        assertEquals("左上圆角外重叠 tips 应由 tips 接收", 1,
+                cornerTipLeftClicks[0]);
+        assertEquals(0, contentClicks[0]);
+        assertEquals(1, tipsClicks[0]);
+        assertEquals(0, bar.getSelectedIndex());
+
+        float overlapCornerRightX = host.getLeft() + bar.getRight() - 1f;
+        float overlapCornerRightY = host.getTop() + bar.getTop() + 1f;
+        dispatchTap(root, overlapCornerRightX, overlapCornerRightY);
+        assertEquals("右上圆角外重叠 tips 应由 tips 接收", 1,
+                cornerTipRightClicks[0]);
+        assertEquals(0, contentClicks[0]);
+        assertEquals(1, cornerTipLeftClicks[0]);
+        assertEquals(0, bar.getSelectedIndex());
+
+        // 下方两角为不可点/透明背景：胶囊圆角外且 tips 无效，应穿透到下方内容。
+        float cornerBottomLeftX = host.getLeft() + bar.getLeft() + 1f;
+        float cornerBottomLeftY = host.getTop() + bar.getBottom() - 1f;
+        dispatchTap(root, cornerBottomLeftX, cornerBottomLeftY);
+        assertEquals("左下透明 tips 不得消费点击", 1, contentClicks[0]);
+        float cornerBottomRightX = host.getLeft() + bar.getRight() - 1f;
+        float cornerBottomRightY = host.getTop() + bar.getBottom() - 1f;
+        dispatchTap(root, cornerBottomRightX, cornerBottomRightY);
+        assertEquals("右下透明 tips 不得消费点击", 2, contentClicks[0]);
+        assertEquals(0, bar.getSelectedIndex());
+
+        // 宽透明 tips 空白处不应拦截，应穿透到下方内容。
+        float blankX = host.getLeft() + Math.round(10f * density);
+        float blankY = host.getTop() + bar.getTop() + bar.getHeight()
+                + Math.round(10f * density);
+        dispatchTap(root, blankX, blankY);
+        assertEquals("宽透明 tips 空白处应穿透", 3, contentClicks[0]);
+        assertEquals(1, tipsClicks[0]);
+        assertEquals(1, cornerTipLeftClicks[0]);
+        assertEquals(1, cornerTipRightClicks[0]);
+
+        // 胶囊本体内部仍正常响应选择。
+        View secondTab = bar.tabViewAt(1);
+        float tabX = host.getLeft() + bar.getLeft() + secondTab.getLeft()
+                + secondTab.getWidth() / 2f;
+        float tabY = host.getTop() + bar.getTop() + secondTab.getTop()
+                + secondTab.getHeight() / 2f;
+        dispatchTap(root, tabX, tabY);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(400L,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals(1, bar.getSelectedIndex());
+        assertEquals(3, contentClicks[0]);
+        assertEquals(1, tipsClicks[0]);
+        assertEquals(1, cornerTipLeftClicks[0]);
+        assertEquals(1, cornerTipRightClicks[0]);
+    }
+
+    @Test
+    public void os3ContentBehindSwitchesBothWaysWithCurrentPage() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        TrackingScrollView scroll = fixture.scroll;
+        content.removeView(scroll);
+        View staticPage = new View(fixture.activity);
+        content.addView(staticPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom()
+                - content.getPaddingBottom();
+
+        assertEquals("静态页初始保留 ABOVE=host",
+                host.getId(), aboveRule(content));
+
+        content.removeView(staticPage);
+        content.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertEquals("切到列表页解除 ABOVE", 0, aboveRule(content));
+        assertEquals(inset, scroll.getPaddingBottom());
+        assertFalse(scroll.getClipToPadding());
+
+        content.removeView(scroll);
+        content.addView(staticPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertEquals("切回静态页恢复 ABOVE=host",
+                host.getId(), aboveRule(content));
+        assertEquals("切回静态页应撤销补偿", 0, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+
+        content.removeView(staticPage);
+        content.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertEquals("再次切回列表页重新解除 ABOVE", 0, aboveRule(content));
+        assertEquals("再次启用不得叠加补偿", inset, scroll.getPaddingBottom());
+        assertFalse(scroll.getClipToPadding());
+    }
+
+    @Test
+    public void os3HiddenOffscreenPartialViewportsDoNotUnlockContent() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        int contentHeight = content.getHeight();
+
+        ScrollView hidden = new ScrollView(fixture.activity);
+        addTallScrollContent(hidden, contentHeight * 3);
+        hidden.setVisibility(View.GONE);
+        ScrollView offscreen = new ScrollView(fixture.activity);
+        addTallScrollContent(offscreen, contentHeight * 3);
+        offscreen.setTranslationX(root.getWidth() + 200f);
+        ScrollView partial = new ScrollView(fixture.activity);
+        partial.setClipToPadding(true);
+        addTallScrollContent(partial, contentHeight * 3);
+        FrameLayout.LayoutParams partialLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, contentHeight,
+                android.view.Gravity.TOP);
+        partialLp.topMargin = contentHeight / 2;
+
+        content.addView(hidden, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(offscreen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(partial, partialLp);
+        layoutRoot(root);
+        assertTrue("局部列表需真实可滚动", partial.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        assertEquals("隐藏/离屏/局部列表不得解除 ABOVE",
+                host.getId(), aboveRule(content));
+        for (ScrollView view : new ScrollView[]{hidden, offscreen, partial}) {
+            assertEquals(0, view.getPaddingBottom());
+            assertTrue(view.getClipToPadding());
+        }
+
+        // 移出隐藏/离屏并让局部列表完整可见后，应重新启用穿底与补偿。
+        content.removeView(hidden);
+        content.removeView(offscreen);
+        partial.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom()
+                - content.getPaddingBottom();
+        assertEquals(0, aboveRule(content));
+        assertEquals(inset, partial.getPaddingBottom());
+        assertFalse(partial.getClipToPadding());
+    }
+
+    @Test
+    public void os3ContentInsetIncludesHostBottomMargin() {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+        ViewGroup root = fixture.root;
+        ViewGroup host = fixture.host;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int margin = Math.round(18f * density);
+
+        RelativeLayout.LayoutParams hostLp =
+                (RelativeLayout.LayoutParams) host.getLayoutParams();
+        hostLp.bottomMargin = margin;
+        host.setLayoutParams(hostLp);
+        reflow(fixture);
+
+        int expected = capsule + host.getPaddingBottom() + margin
+                - fixture.content.getPaddingBottom();
+        assertEquals("补偿应纳入宿主底 margin",
+                expected, fixture.scroll.getPaddingBottom());
+    }
+
+    @Test
+    public void os3RtlHostShrinksPaddingKeepsCompensationAndRestores() {
+        ApplicationInfo appInfoApp = RuntimeEnvironment.getApplication().getApplicationInfo();
+        int originalAppFlags = appInfoApp.flags;
+        appInfoApp.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+        try {
+            Fixture fixture = createFixture(false);
+            ApplicationInfo appInfo = fixture.activity.getApplicationInfo();
+            int originalFlags = appInfo.flags;
+            appInfo.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+            try {
+                TrackingScrollView scroll = fixture.scroll;
+                scroll.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                scroll.setPaddingRelative(12, 0, 24, 16);
+                layoutRoot(fixture.root);
+                assertEquals("RTL 需实际解析为 RTL",
+                        View.LAYOUT_DIRECTION_RTL, scroll.getLayoutDirection());
+                installAndLayout(fixture);
+                ViewGroup host = fixture.host;
+                float density = fixture.root.getResources().getDisplayMetrics().density;
+                int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+                int inset = capsule + host.getPaddingBottom()
+                        - fixture.content.getPaddingBottom();
+                assertEquals(Math.max(16, inset), scroll.getPaddingBottom());
+                assertEquals(12, scroll.getPaddingStart());
+                assertEquals(24, scroll.getPaddingEnd());
+                assertEquals(24, scroll.getPaddingLeft());
+                assertEquals(12, scroll.getPaddingRight());
+
+                // 宿主在 RTL 下调小 bottom padding：保留宿主新基线并恢复安全停靠，
+                // 不丢补偿、不叠加，且保留相对左右 padding。
+                scroll.setPaddingRelative(12, 0, 24, 4);
+                reflow(fixture);
+                assertEquals("宿主调小 padding 后仍保持必要补偿",
+                        Math.max(4, inset), scroll.getPaddingBottom());
+                assertEquals(12, scroll.getPaddingStart());
+                assertEquals(24, scroll.getPaddingEnd());
+                assertEquals(24, scroll.getPaddingLeft());
+                assertEquals(12, scroll.getPaddingRight());
+
+                HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+                HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+                GlassConfig.load(fixture.activity);
+                LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+                assertEquals("卸载恢复宿主新基线", 4, scroll.getPaddingBottom());
+                assertEquals(12, scroll.getPaddingStart());
+                assertEquals(24, scroll.getPaddingEnd());
+                assertEquals(24, scroll.getPaddingLeft());
+                assertEquals(12, scroll.getPaddingRight());
+                assertTrue(scroll.getClipToPadding());
+            } finally {
+                appInfo.flags = originalFlags;
+            }
+        } finally {
+            appInfoApp.flags = originalAppFlags;
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w400dp-h800dp")
+    public void os3ContentBehindStaysStableAcrossTenLayouts() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        float density = root.getResources().getDisplayMetrics().density;
+        int listHeight = Math.round(190f * density);
+        TrackingScrollView topList = new TrackingScrollView(fixture.activity);
+        topList.setFillViewport(true);
+        addTallScrollContent(topList, Math.max(4000, root.getHeight() * 4));
+        content.addView(topList, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, listHeight,
+                android.view.Gravity.TOP));
+        layoutRoot(root);
+        assertTrue("顶部小列表需真实可滚动", topList.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮小列表不应解除 ABOVE",
+                    host.getId(), aboveRule(content));
+            assertEquals("第 " + round + " 轮不应重复写规则",
+                    writes, content.layoutParamWrites);
+            assertEquals(0, topList.getPaddingBottom());
+            assertTrue(topList.getClipToPadding());
+        }
+
+        content.removeView(topList);
+        content.addView(fixture.scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        layoutOnce(fixture);
+        layoutOnce(fixture);
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom()
+                - content.getPaddingBottom();
+        writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮主列表应稳定启用", 0,
+                    aboveRule(content));
+            assertEquals("第 " + round + " 轮补偿不应抖动",
+                    inset, fixture.scroll.getPaddingBottom());
+            assertEquals("第 " + round + " 轮不应重复写规则",
+                    writes, content.layoutParamWrites);
+            assertFalse(fixture.scroll.getClipToPadding());
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w400dp-h800dp")
+    public void os3FixedHeightShortViewportWithoutOverlapStaysDocked() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        float density = root.getResources().getDisplayMetrics().density;
+        int fixedHeight = Math.max(1, root.getHeight() - Math.round(76f * density));
+        TrackingScrollView fixedView = new TrackingScrollView(fixture.activity);
+        fixedView.setFillViewport(true);
+        addTallScrollContent(fixedView, 100);
+        content.addView(fixedView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, fixedHeight,
+                android.view.Gravity.TOP));
+        layoutRoot(root);
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮固定高度无重叠内容保持占位",
+                    host.getId(), aboveRule(content));
+            assertEquals("第 " + round + " 轮不得反复写规则",
+                    writes, content.layoutParamWrites);
+            assertEquals(0, fixedView.getPaddingBottom());
+            assertTrue(fixedView.getClipToPadding());
+        }
+    }
+
+    @Test
+    public void os3ContentInsetUsesActualOverlapWithFixedBottomSibling() {
+        Fixture fixture = createFixture(false);
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        float density = fixture.root.getResources().getDisplayMetrics().density;
+        final int[] fixedClicks = {0};
+        int smallFixed = Math.round(4f * density);
+        LinearLayout page = new LinearLayout(fixture.activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        TrackingScrollView scroll = new TrackingScrollView(fixture.activity);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(true);
+        addTallScrollContent(scroll, Math.max(4000,
+                fixture.root.getHeight() * 4));
+        page.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        View fixed = new View(fixture.activity);
+        fixed.setOnClickListener(v -> fixedClicks[0]++);
+        page.addView(fixed, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, smallFixed));
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(fixture.root);
+        assertTrue("固定底部兄弟上方列表需真实可滚动",
+                scroll.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        reflow(fixture);
+        ViewGroup host = fixture.host;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int expected = Math.max(0, capsule + host.getPaddingBottom()
+                - smallFixed - content.getPaddingBottom());
+        assertTrue(expected > 0);
+        assertEquals(0, aboveRule(content));
+        assertEquals("固定底栏兄弟应只补偿实际重叠量",
+                expected, scroll.getPaddingBottom());
+        assertFalse(scroll.getClipToPadding());
+        int capsuleTop = host.getTop() + fixture.os3Bar.getTop();
+        int capsuleBottom = capsuleTop + fixture.os3Bar.getHeight();
+        int fixedCenterY = topInRoot(fixed, fixture.root) + fixed.getHeight() / 2;
+        assertFalse("固定底部按钮中心不得落入胶囊",
+                fixedCenterY >= capsuleTop && fixedCenterY < capsuleBottom);
+        dispatchTap(fixture.root, fixture.root.getWidth() / 2f, fixedCenterY);
+        assertEquals("固定底部按钮应可点击", 1, fixedClicks[0]);
+
+        LinearLayout.LayoutParams largeLp =
+                (LinearLayout.LayoutParams) fixed.getLayoutParams();
+        largeLp.height = Math.round(80f * density);
+        fixed.setLayoutParams(largeLp);
+        reflow(fixture);
+        assertEquals("固定操作区与胶囊重叠时保留 ABOVE 占位",
+                host.getId(), aboveRule(content));
+        assertEquals("保留占位后撤销列表补偿", 0, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+        int fixedCenterY2 = topInRoot(fixed, fixture.root) + fixed.getHeight() / 2;
+        int capsuleTop2 = host.getTop() + fixture.os3Bar.getTop();
+        int capsuleBottom2 = capsuleTop2 + fixture.os3Bar.getHeight();
+        assertFalse("保留占位后固定按钮中心不得落入胶囊",
+                fixedCenterY2 >= capsuleTop2 && fixedCenterY2 < capsuleBottom2);
+        dispatchTap(fixture.root, fixture.root.getWidth() / 2f, fixedCenterY2);
+        assertEquals("保留占位后固定按钮仍可点击", 2, fixedClicks[0]);
+    }
+
+    @Test
+    public void os3ContentInsetSeparatesHostWritesFromModuleCompensation() {
+        int[] hostValues = {0, 40, 79, 80, 120};
+        for (int hostValue : hostValues) {
+            useOs3Mode();
+            Fixture fixture = createFixture(false);
+            fixture.scroll.setPadding(fixture.scroll.getPaddingLeft(),
+                    fixture.scroll.getPaddingTop(),
+                    fixture.scroll.getPaddingRight(), 16);
+            layoutRoot(fixture.root);
+            installAndLayout(fixture);
+            FrameLayout content = fixture.content;
+            TrackingScrollView scroll = fixture.scroll;
+            ViewGroup host = fixture.host;
+            float density = fixture.root.getResources().getDisplayMetrics().density;
+            int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+            int inset = capsule + host.getPaddingBottom()
+                    - content.getPaddingBottom();
+            int initial = Math.max(16, inset);
+            assertEquals("初始按当前 padding 与遮挡取安全值", initial,
+                    scroll.getPaddingBottom());
+
+            scroll.setPadding(scroll.getPaddingLeft(), scroll.getPaddingTop(),
+                    scroll.getPaddingRight(), hostValue);
+            reflow(fixture);
+            int expectedActive = Math.max(hostValue, inset);
+            assertEquals("hostValue=" + hostValue + " 应按宿主值与遮挡取安全值",
+                    expectedActive, scroll.getPaddingBottom());
+
+            HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+            HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+            GlassConfig.load(fixture.activity);
+            LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("hostValue=" + hostValue + " 首次卸载应保留宿主值",
+                    hostValue, scroll.getPaddingBottom());
+            assertTrue(scroll.getClipToPadding());
+
+            useOs3Mode();
+            layoutRoot(fixture.root);
+            installAndLayout(fixture);
+            assertEquals("hostValue=" + hostValue + " 重装应保持同一语义",
+                    expectedActive, scroll.getPaddingBottom());
+            assertFalse(scroll.getClipToPadding());
+
+            HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+            HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+            GlassConfig.load(fixture.activity);
+            LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("hostValue=" + hostValue + " 二次卸载应保留宿主值",
+                    hostValue, scroll.getPaddingBottom());
+            assertTrue(scroll.getClipToPadding());
+        }
+    }
+
+    @Test
+    public void os3HostExternalPaddingSurvivesDetachReattachAndUninstall() {
+        useOs3Mode();
+        Fixture fixture = createFixture(false);
+        fixture.scroll.setPadding(fixture.scroll.getPaddingLeft(),
+                fixture.scroll.getPaddingTop(),
+                fixture.scroll.getPaddingRight(), 16);
+        layoutRoot(fixture.root);
+        installAndLayout(fixture);
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        TrackingScrollView scroll = fixture.scroll;
+        ViewGroup host = fixture.host;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int required = capsule + host.getPaddingBottom()
+                - content.getPaddingBottom();
+        int initial = Math.max(16, required);
+        assertEquals(initial, scroll.getPaddingBottom());
+
+        int hostValue = initial + 24;
+        scroll.setPadding(scroll.getPaddingLeft(), scroll.getPaddingTop(),
+                scroll.getPaddingRight(), hostValue);
+        reflow(fixture);
+        assertEquals("宿主外部写入持续挂载时保留", hostValue,
+                scroll.getPaddingBottom());
+
+        content.removeView(scroll);
+        assertEquals("宿主写入离树不应回退旧基线", hostValue,
+                scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+
+        content.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        layoutOnce(fixture);
+        layoutOnce(fixture);
+        assertEquals("外部写入离树重挂不得重复叠加", hostValue,
+                scroll.getPaddingBottom());
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("卸载仍保留宿主新基线", hostValue,
+                scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+    }
+
+    @Test
+    public void os3ContentInsetImmediateDetachRestoresBaseline() {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+        FrameLayout content = fixture.content;
+        ViewGroup host = fixture.host;
+        float density = fixture.root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom()
+                - content.getPaddingBottom();
+        assertEquals(inset, fixture.scroll.getPaddingBottom());
+        content.removeView(fixture.scroll);
+        assertEquals("立即脱挂应撤销补偿", 0, fixture.scroll.getPaddingBottom());
+        assertTrue(fixture.scroll.getClipToPadding());
+
+        TrackingScrollView late = new TrackingScrollView(fixture.activity);
+        late.setFillViewport(true);
+        addTallScrollContent(late, Math.max(4000,
+                fixture.root.getHeight() * 4));
+        content.addView(late, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(fixture.root);
+        assertTrue("后挂列表需真实可滚动", late.canScrollVertically(1));
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        assertEquals("附上列表应先完成补偿", inset, late.getPaddingBottom());
+        content.removeView(late);
+        assertEquals("补偿后立即 detach 应恢复宿主基线", 0,
+                late.getPaddingBottom());
+        assertTrue(late.getClipToPadding());
+    }
+
+    @Test
+    @Config(qualifiers = "w400dp-h800dp")
+    public void os3WeightedFlexibleViewportDoesNotOscillate() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        float density = root.getResources().getDisplayMetrics().density;
+        LinearLayout page = new LinearLayout(fixture.activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        TrackingScrollView list = new TrackingScrollView(fixture.activity);
+        list.setFillViewport(true);
+        list.setClipToPadding(true);
+        addTallScrollContent(list, Math.max(4000, root.getHeight() * 4));
+        page.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 983f));
+        View bottom = new View(fixture.activity);
+        page.addView(bottom, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 17f));
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("多权重列表需真实可滚动", list.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("第 " + round + " 轮多权重预测不应解除 ABOVE",
+                    host.getId(), aboveRule(content));
+            assertEquals("第 " + round + " 轮多权重不应反复写规则",
+                    writes, content.layoutParamWrites);
+            assertEquals(0, list.getPaddingBottom());
+            assertTrue(list.getClipToPadding());
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w400dp-h800dp")
+    public void os3FrameLayoutDefaultAndTopGravityStayDocked() {
+        for (boolean explicitTop : new boolean[]{false, true}) {
+            useOs3Mode();
+            Fixture fixture = createFixture(false);
+            ViewGroup root = fixture.root;
+            CountingContent content = (CountingContent) fixture.content;
+            content.removeView(fixture.scroll);
+            float density = root.getResources().getDisplayMetrics().density;
+            int listHeight = Math.round(720f * density);
+            TrackingScrollView list = new TrackingScrollView(fixture.activity);
+            list.setFillViewport(true);
+            list.setClipToPadding(true);
+            addTallScrollContent(list, Math.max(4000, root.getHeight() * 4));
+            FrameLayout.LayoutParams lp = explicitTop
+                    ? new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, listHeight,
+                            android.view.Gravity.TOP)
+                    : new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, listHeight);
+            content.addView(list, lp);
+            layoutRoot(root);
+            assertTrue("gravity=" + explicitTop + " 列表需真实可滚动",
+                    list.canScrollVertically(1));
+
+            installAndLayout(fixture);
+            ViewGroup host = fixture.host;
+            int writes = content.layoutParamWrites;
+            for (int round = 0; round < 10; round++) {
+                layoutOnce(fixture);
+                assertEquals("explicitTop=" + explicitTop + " 第 " + round
+                                + " 轮不应解除 ABOVE",
+                        host.getId(), aboveRule(content));
+                assertEquals("explicitTop=" + explicitTop + " 第 " + round
+                                + " 轮不得反复写规则",
+                        writes, content.layoutParamWrites);
+                assertEquals(0, list.getPaddingBottom());
+                assertTrue(list.getClipToPadding());
+            }
+
+            HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+            HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+            GlassConfig.load(fixture.activity);
+            LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w400dp-h800dp")
+    public void os3ExplicitWeightSumViewportDoesNotOscillate() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        float density = root.getResources().getDisplayMetrics().density;
+        LinearLayout page = new LinearLayout(fixture.activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setWeightSum(1000f);
+        TrackingScrollView list = new TrackingScrollView(fixture.activity);
+        list.setFillViewport(true);
+        list.setClipToPadding(true);
+        addTallScrollContent(list, Math.max(4000, root.getHeight() * 4));
+        page.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 984f));
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("显式 weightSum 列表需真实可滚动", list.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("显式 weightSum 第 " + round + " 轮不应解除 ABOVE",
+                    host.getId(), aboveRule(content));
+            assertEquals("显式 weightSum 第 " + round + " 轮不得反复写规则",
+                    writes, content.layoutParamWrites);
+            assertEquals(0, list.getPaddingBottom());
+            assertTrue(list.getClipToPadding());
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w400dp-h800dp")
+    public void os3NestedWeightedLayoutDoesNotOscillate() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        float density = root.getResources().getDisplayMetrics().density;
+        FrameLayout page = new FrameLayout(fixture.activity);
+        LinearLayout inner = new LinearLayout(fixture.activity);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        TrackingScrollView list = new TrackingScrollView(fixture.activity);
+        list.setFillViewport(true);
+        list.setClipToPadding(true);
+        addTallScrollContent(list, Math.max(4000, root.getHeight() * 4));
+        inner.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 983f));
+        inner.addView(new View(fixture.activity), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 17f));
+        page.addView(inner, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertTrue("嵌套多权重列表需真实可滚动", list.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        ViewGroup host = fixture.host;
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 10; round++) {
+            layoutOnce(fixture);
+            assertEquals("嵌套布局第 " + round + " 轮不应解除 ABOVE",
+                    host.getId(), aboveRule(content));
+            assertEquals("嵌套布局第 " + round + " 轮不得反复写规则",
+                    writes, content.layoutParamWrites);
+            assertEquals(0, list.getPaddingBottom());
+            assertTrue(list.getClipToPadding());
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w400dp-h800dp")
+    public void os3OverlayFixedButtonBlocksBehind() {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        float density = root.getResources().getDisplayMetrics().density;
+        TrackingScrollView list = new TrackingScrollView(fixture.activity);
+        list.setFillViewport(true);
+        list.setClipToPadding(true);
+        addTallScrollContent(list, Math.max(4000, root.getHeight() * 4));
+        content.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        final int[] buttonClicks = {0};
+        View button = new View(fixture.activity);
+        button.setOnClickListener(v -> buttonClicks[0]++);
+        int buttonSize = Math.round(80f * density);
+        FrameLayout.LayoutParams buttonLp = new FrameLayout.LayoutParams(
+                buttonSize, buttonSize,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        content.addView(button, buttonLp);
+        layoutRoot(root);
+        assertTrue("叠放列表需真实可滚动", list.canScrollVertically(1));
+
+        installAndLayout(fixture);
+        reflow(fixture);
+        ViewGroup host = fixture.host;
+        assertEquals("叠放可点按钮落入胶囊范围时保留 ABOVE 占位",
+                host.getId(), aboveRule(content));
+        assertEquals(0, list.getPaddingBottom());
+        assertTrue(list.getClipToPadding());
+        int capsuleTop = host.getTop() + fixture.os3Bar.getTop();
+        int capsuleBottom = capsuleTop + fixture.os3Bar.getHeight();
+        int centerY = topInRoot(button, root) + button.getHeight() / 2;
+        assertFalse("叠放按钮中心不得落入胶囊",
+                centerY >= capsuleTop && centerY < capsuleBottom);
+        dispatchTap(root, root.getWidth() / 2f, centerY);
+        assertEquals("叠放按钮应可点击", 1, buttonClicks[0]);
+    }
+
+    @Test
+    public void os3HostExternalPaddingStableAcrossReinstall() {
+        useOs3Mode();
+        Fixture fixture = createFixture(false);
+        fixture.scroll.setPadding(fixture.scroll.getPaddingLeft(),
+                fixture.scroll.getPaddingTop(),
+                fixture.scroll.getPaddingRight(), 16);
+        layoutRoot(fixture.root);
+        installAndLayout(fixture);
+        FrameLayout content = fixture.content;
+        TrackingScrollView scroll = fixture.scroll;
+        ViewGroup host = fixture.host;
+        float density = fixture.root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom()
+                - content.getPaddingBottom();
+        int initial = Math.max(16, inset);
+        assertEquals(initial, scroll.getPaddingBottom());
+        int hostValue = initial + 24;
+        scroll.setPadding(scroll.getPaddingLeft(), scroll.getPaddingTop(),
+                scroll.getPaddingRight(), hostValue);
+        reflow(fixture);
+        assertEquals(hostValue, scroll.getPaddingBottom());
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(hostValue, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+
+        useOs3Mode();
+        layoutRoot(fixture.root);
+        installAndLayout(fixture);
+        assertEquals("重新安装同一实例不得重复叠加上限", hostValue,
+                scroll.getPaddingBottom());
+        assertFalse(scroll.getClipToPadding());
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("再次卸载仍保留宿主基线", hostValue,
+                scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+    }
+
+    @Test
+    public void os3DestroyDiscardUnbindsListenerAndRestoresReusableView() {
+        Fixture fixture = createFixture(false);
+        TrackingScrollView scroll = fixture.scroll;
+        int listenerBaseline = attachListenerCount(scroll);
+        installAndLayout(fixture);
+        float density = fixture.root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + fixture.host.getPaddingBottom()
+                - fixture.content.getPaddingBottom();
+        assertEquals(inset, scroll.getPaddingBottom());
+        assertFalse(scroll.getClipToPadding());
+        assertTrue("安装应新增 attach 监听",
+                attachListenerCount(scroll) > listenerBaseline);
+
+        fixture.controller.pause().stop().destroy();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(fixture.activity.isDestroyed());
+        invokePrivate("discardDestroyedSnapshot", new Class<?>[0]);
+
+        assertNull(getInstallerField("sSnapshot"));
+        assertEquals("销毁丢弃快照应撤销模块补偿", 0, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+        assertEquals("销毁丢弃快照应解绑本次 attach 监听", listenerBaseline,
+                attachListenerCount(scroll));
+
+        ViewGroup oldParent = (ViewGroup) scroll.getParent();
+        if (oldParent != null) {
+            oldParent.removeView(scroll);
+        }
+        ActivityController<Activity> second =
+                Robolectric.buildActivity(Activity.class).setup();
+        controllers.add(second);
+        Activity activity = second.get();
+        FrameLayout container = new FrameLayout(activity);
+        container.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        activity.setContentView(container);
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        container.measure(
+                View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.EXACTLY));
+        container.layout(0, 0, dm.widthPixels, dm.heightPixels);
+        assertEquals("复用视图不残留补偿", 0, scroll.getPaddingBottom());
+        assertTrue(scroll.getClipToPadding());
+        assertEquals(listenerBaseline, attachListenerCount(scroll));
+    }
+
+    // ==================== 夹具与工具 ====================
+
+    private static final class Fixture {
+        ActivityController<Activity> controller;
+        Activity activity;
+        RelativeLayout root;
+        FrameLayout content;
+        TrackingScrollView scroll;
+        RadioGroup bar;
+        ViewGroup host;
+        Os3FloatingBar os3Bar;
+        final java.util.concurrent.atomic.AtomicInteger clicks =
+                new java.util.concurrent.atomic.AtomicInteger();
+    }
+
+    private static final class CountingContent extends FrameLayout {
+        int layoutParamWrites;
+
+        CountingContent(Context context) {
+            super(context);
+        }
+
+        @Override
+        public void setLayoutParams(ViewGroup.LayoutParams params) {
+            layoutParamWrites++;
+            super.setLayoutParams(params);
+        }
+    }
+
+    private static void addTallScrollContent(ScrollView scroll, int contentHeight) {
+        LinearLayout list = new LinearLayout(scroll.getContext());
+        list.setOrientation(LinearLayout.VERTICAL);
+        View item = new View(scroll.getContext());
+        list.addView(item, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, contentHeight));
+        scroll.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private static final class TrackingScrollView extends ScrollView {
+        private final List<Integer> actions = new ArrayList<>();
+
+        TrackingScrollView(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            actions.add(ev.getActionMasked());
+            return super.dispatchTouchEvent(ev);
+        }
+
+        boolean actionSeen(int action) {
+            return actions.contains(action);
+        }
+    }
+
+    private static final class FailOnOs3RuleContent extends FrameLayout {
+        private boolean failOnce;
+        private boolean triggered;
+        private int triggeredAbove;
+        private int triggeredScrollPadding;
+        private boolean triggeredScrollClipToPadding = true;
+
+        FailOnOs3RuleContent(Context context, boolean failOnce) {
+            super(context);
+            this.failOnce = failOnce;
+        }
+
+        boolean wasTriggered() {
+            return triggered;
+        }
+
+        int triggeredAboveRule() {
+            return triggeredAbove;
+        }
+
+        int triggeredScrollPadding() {
+            return triggeredScrollPadding;
+        }
+
+        boolean triggeredScrollClipToPadding() {
+            return triggeredScrollClipToPadding;
+        }
+
+        @Override
+        public void setLayoutParams(ViewGroup.LayoutParams params) {
+            if (failOnce && params instanceof RelativeLayout.LayoutParams) {
+                int above = ((RelativeLayout.LayoutParams) params)
+                        .getRules()[RelativeLayout.ABOVE];
+                if (above != FakeIdResourcesShadow.ID_BAR) {
+                    failOnce = false;
+                    triggered = true;
+                    triggeredAbove = above;
+                    if (getChildCount() > 0 && getChildAt(0) instanceof ScrollView) {
+                        ScrollView child = (ScrollView) getChildAt(0);
+                        triggeredScrollPadding = child.getPaddingBottom();
+                        triggeredScrollClipToPadding = child.getClipToPadding();
+                    }
+                    throw new IllegalStateException(
+                            "injected content constraint failure after OS3 inset");
+                }
+            }
+            super.setLayoutParams(params);
+        }
+    }
+
+    private Fixture createFixture(boolean failContentConstraint) {
+        ActivityController<Activity> controller =
+                Robolectric.buildActivity(Activity.class).setup();
+        controllers.add(controller);
+        Activity activity = controller.get();
+
+        RelativeLayout root = new RelativeLayout(activity);
+        root.setId(FakeIdResourcesShadow.ID_ROOT);
+
+        FrameLayout content = failContentConstraint
+                ? new FailOnOs3RuleContent(activity, true)
+                : new CountingContent(activity);
+        content.setId(FakeIdResourcesShadow.ID_CONTENT);
+
+        TrackingScrollView scroll = new TrackingScrollView(activity);
+        scroll.setClipToPadding(true);
+        scroll.setFillViewport(true);
+        Fixture fixture = new Fixture();
+        fixture.controller = controller;
+        fixture.activity = activity;
+        fixture.root = root;
+        fixture.content = content;
+        fixture.scroll = scroll;
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < 40; i++) {
+            View item = new View(activity);
+            item.setOnClickListener(v -> fixture.clicks.incrementAndGet());
+            list.addView(item, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 100));
+        }
+        scroll.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        content.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        RadioGroup bar = new RadioGroup(activity);
+        bar.setId(FakeIdResourcesShadow.ID_BAR);
+        RadioButton first = new RadioButton(activity);
+        first.setId(ID_FIRST);
+        first.setText("首页");
+        RadioButton second = new RadioButton(activity);
+        second.setId(ID_SECOND);
+        second.setText("我的");
+        bar.addView(first);
+        bar.addView(second);
+        bar.check(ID_FIRST);
+        fixture.bar = bar;
+
+        RelativeLayout.LayoutParams contentLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        contentLp.addRule(RelativeLayout.ABOVE, FakeIdResourcesShadow.ID_BAR);
+        root.addView(content, contentLp);
+        RelativeLayout.LayoutParams barLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        barLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        root.addView(bar, barLp);
+
+        activity.setContentView(root);
+        layoutRoot(root);
+        return fixture;
+    }
+
+    private static void installAndLayout(Fixture fixture) {
+        useOs3Mode();
+        LiquidGlassInstaller.scheduleInstall(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(500L,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        layoutRoot(fixture.root);
+
+        Object snapshot = getInstallerField("sSnapshot");
+        assertNotNull("OS3 应完成安装", snapshot);
+        ViewGroup host = findHost(fixture.root);
+        assertNotNull("OS3 宿主应挂到根布局", host);
+        assertTrue("OS3 宿主应挂窗", host.isAttachedToWindow());
+        fixture.host = host;
+        fixture.os3Bar = null;
+        for (int i = 0; i < host.getChildCount(); i++) {
+            View child = host.getChildAt(i);
+            if (child instanceof Os3FloatingBar) {
+                fixture.os3Bar = (Os3FloatingBar) child;
+                break;
+            }
+        }
+        assertNotNull("OS3 胶囊应挂到宿主", fixture.os3Bar);
+        host.animate().cancel();
+        host.setAlpha(1f);
+        host.setScaleX(1f);
+        host.setScaleY(1f);
+        assertEquals(FakeIdResourcesShadow.ID_ROOT, fixture.root.getId());
+    }
+
+    private static ViewGroup findHost(ViewGroup root) {
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View child = root.getChildAt(i);
+            if (child instanceof ViewGroup
+                    && child.getClass().getName().endsWith("LiquidGlassHostLayout")) {
+                return (ViewGroup) child;
+            }
+        }
+        return null;
+    }
+
+    private static int attachListenerCount(View view) {
+        try {
+            Field infoField = View.class.getDeclaredField("mListenerInfo");
+            infoField.setAccessible(true);
+            Object info = infoField.get(view);
+            if (info == null) {
+                return 0;
+            }
+            Field listenersField =
+                    info.getClass().getDeclaredField("mOnAttachStateChangeListeners");
+            listenersField.setAccessible(true);
+            Object listeners = listenersField.get(info);
+            if (listeners == null) {
+                return 0;
+            }
+            if (listeners instanceof java.util.Collection) {
+                return ((java.util.Collection<?>) listeners).size();
+            }
+            if (listeners.getClass().isArray()) {
+                return java.lang.reflect.Array.getLength(listeners);
+            }
+            return 0;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static Object invokePrivate(String name, Class<?>[] paramTypes, Object... args) {
+        try {
+            Method method = INSTALLER_CLASS.getDeclaredMethod(name, paramTypes);
+            method.setAccessible(true);
+            return method.invoke(INSTALLER, args);
+        } catch (ReflectiveOperationException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            throw new AssertionError(cause);
+        }
+    }
+
+    private static void layoutOnce(Fixture fixture) {
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+    }
+
+    private static void reflow(Fixture fixture) {
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        layoutRoot(fixture.root);
+    }
+
+    private static int aboveRule(View content) {
+        RelativeLayout.LayoutParams lp =
+                (RelativeLayout.LayoutParams) content.getLayoutParams();
+        return lp.getRules()[RelativeLayout.ABOVE];
+    }
+
+    private static int topInRoot(View view, View root) {
+        int y = 0;
+        View current = view;
+        while (current != null && current != root) {
+            y += current.getTop();
+            ViewParent parent = current.getParent();
+            if (!(parent instanceof View)) {
+                break;
+            }
+            View parentView = (View) parent;
+            y -= parentView.getScrollY();
+            current = parentView;
+        }
+        return y;
+    }
+
+    private static void layoutRoot(ViewGroup root) {
+        DisplayMetrics dm = root.getResources().getDisplayMetrics();
+        int width = dm.widthPixels;
+        int height = dm.heightPixels;
+        root.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+        root.layout(0, 0, width, height);
+    }
+
+    private static void dispatchTap(View root, float x, float y) {
+        long downTime = SystemClock.uptimeMillis();
+        dispatchMotion(root, downTime, downTime, MotionEvent.ACTION_DOWN, x, y);
+        dispatchMotion(root, downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void dispatchMotion(View root, long downTime, long eventTime,
+                                       int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
+        root.dispatchTouchEvent(event);
+        event.recycle();
+    }
+
+    private static void useOs3Mode() {
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, true);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, true);
+        HeyboxPrefs.setBoolean(App.KEY_GLASS_OS3_FLOATING_BAR, true);
+        HeyboxPrefs.setBoolean(App.KEY_GLASS_SEARCH_IN_BAR, false);
+        HeyboxPrefs.setBoolean(App.KEY_HIDE_ADD, false);
+        HeyboxPrefs.setBoolean(App.KEY_GLASS_IMMERSIVE, false);
+        HeyboxPrefs.setString(App.KEY_GLASS_PROVIDER, "");
+        GlassConfig.load(RuntimeEnvironment.getApplication());
+    }
+
+    private static void resetPrefs() {
+        try {
+            Object prefs = singleton(HeyboxPrefs.class);
+            setField(HeyboxPrefs.class, prefs, "sPrefs", null);
+            setField(HeyboxPrefs.class, prefs, "sContext", null);
+            setField(HeyboxPrefs.class, prefs, "diskStamp", -1L);
+            setField(HeyboxPrefs.class, prefs, "diskBooleans", null);
+            setField(HeyboxPrefs.class, prefs, "lastLocalWriteAt", 0L);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        Application app = RuntimeEnvironment.getApplication();
+        app.getSharedPreferences(HeyboxPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().clear().commit();
+        HeyboxPrefs.init(app);
+        GlassConfig.resetDefaults();
+    }
+
+    private static void resetInstallerState() {
+        setInstallerField("sMainRef", null);
+        setInstallerField("sCandidateMainRef", null);
+        setInstallerField("sCandidateRequestId", 0L);
+        setInstallerField("sRequestSeq", 0L);
+        setInstallerField("sSnapshot", null);
+        setInstallerField("sSyncGen", 0);
+        setInstallerField("sHostRef", null);
+        setInstallerField("sWrappedListener", null);
+        setInstallerField("sOriginalCheckedListener", null);
+        setInstallerField("sMidPreDraw", null);
+        setInstallerField("sSearchVisibilityListener", null);
+        setInstallerField("sSearchVisibilityRoot", new WeakReference<View>(null));
+        setInstallerField("sTabBarRef", new WeakReference<View>(null));
+        setInstallerField("sRadioBarRef", new WeakReference<RadioGroup>(null));
+        setInstallerField("sMidTabRef", new WeakReference<View>(null));
+        setInstallerField("sSearchIconRef", new WeakReference<View>(null));
+        setInstallerField("sSearchTitleBarRef", new WeakReference<View>(null));
+        setInstallerField("sCenterRefStatic", null);
+        setInstallerField("sGlassCircleRef", null);
+        setInstallerField("sContentViewRef", null);
+        setInstallerField("sTabBarActive", false);
+        setInstallerField("sSyncing", false);
+        setInstallerField("sBuildSig", "");
+        setInstallerField("sSearchTabIndex", -1);
+        setInstallerField("sLastTabs", -1);
+        setInstallerField("sStableTabs", -1);
+        setInstallerField("sDensity", 0f);
+        setInstallerField("sBasePadBottom", 0);
+        setInstallerField("sInstallPadBottom", 0);
+        setInstallerField("sNavPad", 0);
+        setInstallerField("sPlusHidden", false);
+        setInstallerField("sCircleMode", false);
+        setInstallerField("sClassicImmersive", false);
+        setInstallerField("sClassicBarHeight", -1);
+        setInstallerField("sClassicBarPadBottom", -1);
+        setInstallerField("sClassicMidMargin", -1);
+        setInstallerField("sClassicBarRef", null);
+        setInstallerField("sClassicMidRef", null);
+        setInstallerField("sClassicOwnerRef", null);
+        setInstallerField("sChromeLight", false);
+        setInstallerField("sFitActive", false);
+        setInstallerField("sSnapWidthChanges", false);
+        setInstallerField("sOs3InsetRoot", null);
+        setInstallerField("sOs3InsetListener", null);
+        ((List<?>) getInstallerField("sVisibleButtons")).clear();
+        ((List<?>) getInstallerField("sAppliedOrder")).clear();
+    }
+
+    private static Object getInstallerField(String name) {
+        return getField(INSTALLER_CLASS, INSTALLER, name);
+    }
+
+    private static void setInstallerField(String name, Object value) {
+        setField(INSTALLER_CLASS, INSTALLER, name, value);
+    }
+
+    private static Object getField(Class<?> cls, Object instance, String name) {
+        try {
+            Field f = field(cls, name);
+            return f.get(Modifier.isStatic(f.getModifiers()) ? null : instance);
+        } catch (IllegalAccessException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void setField(Class<?> cls, Object instance, String name, Object value) {
+        try {
+            Field f = field(cls, name);
+            f.set(Modifier.isStatic(f.getModifiers()) ? null : instance, value);
+        } catch (IllegalAccessException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static Field field(Class<?> cls, String name) {
+        try {
+            Field f = cls.getDeclaredField(name);
+            f.setAccessible(true);
+            return f;
+        } catch (NoSuchFieldException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static Object singleton(Class<?> cls) {
+        try {
+            return cls.getField("INSTANCE").get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+}
