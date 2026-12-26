@@ -3049,6 +3049,7 @@ object LiquidGlassInstaller {
                 + Math.max(0, hostMargin) - content.getPaddingBottom())
         val selected = ArrayList<View>(candidates.size)
         val insets = ArrayList<Int>(candidates.size)
+        var fixedInteractionBlocked = false
         if (capsuleRect == null) {
             for (v in candidates) {
                 selected.add(v)
@@ -3081,6 +3082,7 @@ object LiquidGlassInstaller {
                 && hasOs3BlockingFixedInteraction(
                     content, capsuleRect, stableBottom, selected)
             ) {
+                fixedInteractionBlocked = true
                 selected.clear()
                 insets.clear()
             }
@@ -3093,6 +3095,23 @@ object LiquidGlassInstaller {
                 }
             }
         }
+        if (selected.isEmpty() && !fixedInteractionBlocked
+            && os3ShouldHoldStableInset(content, contentSnap)
+        ) {
+            var holdBlocked = false
+            if (capsuleRect != null) {
+                val skipTargets = os3ActiveInsetTargets(contentSnap)
+                holdBlocked = hasOs3BlockingFixedInteraction(
+                    content, capsuleRect, stableBottom, skipTargets)
+            }
+            if (holdBlocked) {
+                fixedInteractionBlocked = true
+                os3ClearStableHold()
+            } else if (os3BeginStableHold(host)) {
+                return true
+            }
+        }
+        os3ClearStableHold()
         val targetSet = HashSet<View>(selected)
         for (v in ArrayList<View>(contentSnap.insetStates.keys)) {
             if (!targetSet.contains(v)) {
@@ -3301,6 +3320,211 @@ object LiquidGlassInstaller {
         } catch (ignored: Throwable) {
             sOs3ScrollReapply = null
             sOs3ScrollReapplyHost = null
+        }
+    }
+
+    private fun os3ContentAboveRule(contentSnap: ContentSnapshot): Int {
+        val clp = contentSnap.view.getLayoutParams() as? RelativeLayout.LayoutParams
+                ?: return -1
+        return clp.getRules()[RelativeLayout.ABOVE]
+    }
+
+    private fun os3IsVisibleDescendantView(view: View, ancestor: ViewGroup): Boolean {
+        var current: View? = view
+        while (current != null) {
+            if (current.getVisibility() != View.VISIBLE || current.getAlpha() <= 0f) {
+                return false
+            }
+            if (current === ancestor) {
+                return true
+            }
+            current = current.getParent() as? View
+        }
+        return false
+    }
+
+    private fun os3IsPotentialVerticalScrollContainer(view: View): Boolean {
+        if (isOs3KnownVerticalScrollableContent(view)) {
+            return true
+        }
+        if (view is ViewGroup && os3IsNestedScrollWrapper(view)) {
+            return true
+        }
+        var cls: Class<*>? = view.javaClass
+        while (cls != null && cls != View::class.java && cls != ViewGroup::class.java) {
+            when (cls.name) {
+                "androidx.recyclerview.widget.RecyclerView",
+                "androidx.core.widget.NestedScrollView",
+                "android.widget.ScrollView",
+                "android.widget.ListView",
+                "android.widget.GridView",
+                "android.widget.AbsListView" -> return true
+            }
+            cls = cls.superclass
+        }
+        return false
+    }
+
+    private fun os3ViewSubtreeHasUnmeasuredScroll(root: View): Boolean {
+        if (root.getVisibility() != View.VISIBLE || root.getAlpha() <= 0f) {
+            return false
+        }
+        if (root.getWidth() <= 0 && root.getHeight() <= 0
+            && os3IsPotentialVerticalScrollContainer(root)
+        ) {
+            return true
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.getChildCount()) {
+                val child = root.getChildAt(i) ?: continue
+                if (os3ViewSubtreeHasUnmeasuredScroll(child)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun os3ActiveInsetTargets(contentSnap: ContentSnapshot): List<View> {
+        val active = ArrayList<View>()
+        for ((view, state) in contentSnap.insetStates) {
+            if (state.ownsPadding || state.clipApplied) {
+                active.add(view)
+            }
+        }
+        return active
+    }
+
+    /**
+     * 水平分页切换尾段/目标页尚未测量完成时（如 fresh 首次打开动态页，
+     * outgoing 页只剩边角且 incoming 页滚动容器仍为 0x0），保持上一稳定解锁状态，
+     * 避免 selected 暂空时把 ABOVE 回退为 host.id 形成瞬态白带；绑定到同一可见 pager
+     * 中仍有效的旧 inset 目标，并以页实际位置判断是否处于切换偏移，排除无关 0x0 占位
+     * 和离屏/隐藏旧页；目标页对齐且无待测量滚动子树时立即释放/回退。
+     */
+    private fun os3ShouldHoldStableInset(
+        content: ViewGroup,
+        contentSnap: ContentSnapshot
+    ): Boolean {
+        if (os3ContentAboveRule(contentSnap) != 0) {
+            return false
+        }
+        val pager = sOs3HorizontalPagerRef?.get() ?: return false
+        if (!os3IsVisibleDescendantView(pager, content)) {
+            return false
+        }
+        if (pager !is ViewGroup) {
+            return false
+        }
+        var hasValidOldTarget = false
+        for ((view, state) in contentSnap.insetStates) {
+            if (!state.ownsPadding && !state.clipApplied) {
+                continue
+            }
+            if (view === content || view === pager) {
+                continue
+            }
+            if (os3IsVisibleDescendantView(view, pager)) {
+                hasValidOldTarget = true
+                break
+            }
+        }
+        if (!hasValidOldTarget) {
+            return false
+        }
+        val pagerWidth = pager.getWidth() - pager.getPaddingLeft() - pager.getPaddingRight()
+        if (pagerWidth <= 0) {
+            return false
+        }
+        val scrollX = try {
+            pager.getScrollX()
+        } catch (ignored: Throwable) {
+            return false
+        }
+        var hasVisiblePage = false
+        var atPageOrigin = false
+        for (i in 0 until pager.getChildCount()) {
+            val child = pager.getChildAt(i) ?: continue
+            if (child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0f) {
+                continue
+            }
+            hasVisiblePage = true
+            val origin = child.getLeft().toFloat() + child.getTranslationX() - pager.getPaddingLeft()
+            if (Math.abs(origin - scrollX) <= 1f) {
+                atPageOrigin = true
+            }
+            val localLeft = child.getLeft().toFloat() + child.getTranslationX() - scrollX
+            val localRight = child.getRight().toFloat() + child.getTranslationX() - scrollX
+            if (localRight <= 0f || localLeft >= pagerWidth.toFloat()) {
+                continue
+            }
+            if (child.getWidth() <= 0 || child.getHeight() <= 0) {
+                return true
+            }
+            if (os3ViewSubtreeHasUnmeasuredScroll(child)) {
+                return true
+            }
+        }
+        if (!hasVisiblePage) {
+            return false
+        }
+        return !atPageOrigin
+    }
+
+    private fun os3BeginStableHold(host: ViewGroup): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (sOs3HoldStartedAt == 0L) {
+            sOs3HoldStartedAt = now
+        }
+        val elapsed = now - sOs3HoldStartedAt
+        if (elapsed >= OS3_STABLE_HOLD_TIMEOUT_MS) {
+            os3ClearStableHold()
+            return false
+        }
+        if (sOs3HoldRecheck == null) {
+            val delay = OS3_STABLE_HOLD_TIMEOUT_MS - elapsed
+            val runnable = object : Runnable {
+                override fun run() {
+                    if (sOs3HoldRecheck !== this) {
+                        return
+                    }
+                    sOs3HoldRecheck = null
+                    sOs3HoldRecheckHost = null
+                    if (sHostRef !== host || sSnapshot?.host !== host) {
+                        return
+                    }
+                    try {
+                        applyOs3HostPadding(host)
+                    } catch (t: Throwable) {
+                        LiquidGlassLog.logErr("os3 hold recheck failed", t)
+                    }
+                }
+            }
+            sOs3HoldRecheck = runnable
+            sOs3HoldRecheckHost = WeakReference(host)
+            try {
+                host.postDelayed(runnable, delay)
+            } catch (ignored: Throwable) {
+                sOs3HoldRecheck = null
+                sOs3HoldRecheckHost = null
+                os3ClearStableHold()
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun os3ClearStableHold() {
+        sOs3HoldStartedAt = 0L
+        val pending = sOs3HoldRecheck
+        val host = sOs3HoldRecheckHost?.get()
+        sOs3HoldRecheck = null
+        sOs3HoldRecheckHost = null
+        if (pending != null && host != null) {
+            try {
+                host.removeCallbacks(pending)
+            } catch (ignored: Throwable) {
+            }
         }
     }
 
@@ -4142,6 +4366,7 @@ object LiquidGlassInstaller {
     }
 
     private fun removeOs3InsetsSync() {
+        os3ClearStableHold()
         val root = sOs3InsetRoot?.get()
         val listener = sOs3InsetListener
         val scrollListener = sOs3ScrollListener
@@ -5498,6 +5723,10 @@ object LiquidGlassInstaller {
     private var sOs3ScrollReapplyHost: WeakReference<ViewGroup>? = null
     private var sOs3HorizontalPagerRef: WeakReference<View>? = null
     private var sOs3HorizontalPagerScrollX: Int = Int.MIN_VALUE
+    private const val OS3_STABLE_HOLD_TIMEOUT_MS = 500L
+    private var sOs3HoldStartedAt: Long = 0L
+    private var sOs3HoldRecheck: Runnable? = null
+    private var sOs3HoldRecheckHost: WeakReference<ViewGroup>? = null
     private val EMPTY_MID_REF: WeakReference<View> =
         WeakReference<View>(null)
 
