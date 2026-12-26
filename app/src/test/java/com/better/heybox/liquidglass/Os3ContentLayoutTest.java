@@ -4076,6 +4076,11 @@ public class Os3ContentLayoutTest {
         FrameLayout gameCard = new FrameLayout(activity);
         visibleViewport.addView(gameCard, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 1088));
+        View cardContent = new View(activity);
+        gameCard.addView(cardContent, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 1088));
+        android.widget.ProgressBar progress = new android.widget.ProgressBar(activity);
+        gameCard.addView(progress, new FrameLayout.LayoutParams(164, 164));
         FrameLayout goneWrap = new FrameLayout(activity);
         goneWrap.setVisibility(View.GONE);
         TrackingScrollView hiddenZeroScroll = new TrackingScrollView(activity);
@@ -4095,6 +4100,11 @@ public class Os3ContentLayoutTest {
         assertEquals(400, visibleViewport.getHeight());
         assertEquals(width, gameCard.getWidth());
         assertEquals(1088, gameCard.getHeight());
+        assertEquals(width, cardContent.getWidth());
+        assertEquals(1088, cardContent.getHeight());
+        assertEquals(View.VISIBLE, progress.getVisibility());
+        assertEquals(164, progress.getWidth());
+        assertEquals(164, progress.getHeight());
         assertEquals(View.GONE, goneWrap.getVisibility());
         assertEquals(0, hiddenZeroScroll.getWidth());
         assertEquals(0, hiddenZeroScroll.getHeight());
