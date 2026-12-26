@@ -20,6 +20,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -2438,6 +2439,12 @@ public class Os3ContentLayoutTest {
         assertEquals(1080, width);
         assertEquals(1920, height);
 
+        for (int i = 0; i < 3; i++) {
+            RadioButton extra = new RadioButton(activity);
+            extra.setId(ID_FIRST + 2 + i);
+            extra.setText("Tab" + i);
+            fixture.bar.addView(extra);
+        }
         NarrowHorizontalHost narrowHost = new NarrowHorizontalHost(activity);
         FrameLayout.LayoutParams narrowLp = new FrameLayout.LayoutParams(
                 600, ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2458,6 +2465,10 @@ public class Os3ContentLayoutTest {
 
         installAndLayout(fixture);
         ViewGroup host = fixture.host;
+        assertTrue("胶囊左缘应覆盖窄卡片露出的5px区域",
+                fixture.os3Bar.getLeft() <= 240);
+        assertTrue("胶囊右缘应覆盖窄卡片露出的5px区域",
+                fixture.os3Bar.getRight() >= 245);
         assertEquals("窄横向容器内窄卡片只露 5px 不得解除 ABOVE",
                 host.getId(), aboveRule(content));
         assertEquals("窄卡片不得被写补偿", 0, card.getPaddingBottom());
@@ -2540,11 +2551,11 @@ public class Os3ContentLayoutTest {
 
         // 连续滚动多次后只合帧重判一次：最终停在静态页终点，无需手动布局。
         pager.scrollTo(width, 0);
-        fixture.root.getViewTreeObserver().dispatchOnScrollChanged();
+        dispatchScrollChanged(fixture);
         Runnable firstPending = (Runnable) getInstallerField("sOs3ScrollReapply");
         assertNotNull("第一次滚动应生成合帧重判任务", firstPending);
         pager.scrollTo(width * 2, 0);
-        fixture.root.getViewTreeObserver().dispatchOnScrollChanged();
+        dispatchScrollChanged(fixture);
         assertSame("连续滚动应复用同一个合帧重判任务", firstPending,
                 getInstallerField("sOs3ScrollReapply"));
         Shadows.shadowOf(Looper.getMainLooper()).idle();
@@ -2647,8 +2658,8 @@ public class Os3ContentLayoutTest {
         assertEquals(inset, dataViewport.getPaddingBottom());
         assertEquals(0, dynamicViewport.getPaddingBottom());
 
-        int transitionScrollX = contentWidth - 280;
-        assertEquals(760, transitionScrollX);
+        int transitionScrollX = contentWidth / 2;
+        assertEquals(520, transitionScrollX);
         pager.scrollTo(transitionScrollX, 0);
         layoutOnce(fixture);
         assertEquals("带内容 padding 的 scrollX 中间帧不得回退 ABOVE",
@@ -3096,8 +3107,20 @@ public class Os3ContentLayoutTest {
         fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
     }
 
+    private static void dispatchScrollChanged(Fixture fixture) {
+        try {
+            ViewTreeObserver observer = fixture.root.getViewTreeObserver();
+            Method method = ViewTreeObserver.class
+                    .getDeclaredMethod("dispatchOnScrollChanged");
+            method.setAccessible(true);
+            method.invoke(observer);
+        } catch (Throwable t) {
+            throw new AssertionError("dispatchOnScrollChanged failed", t);
+        }
+    }
+
     private static void dispatchScrollFrame(Fixture fixture) {
-        fixture.root.getViewTreeObserver().dispatchOnScrollChanged();
+        dispatchScrollChanged(fixture);
         Shadows.shadowOf(Looper.getMainLooper()).idle();
     }
 
