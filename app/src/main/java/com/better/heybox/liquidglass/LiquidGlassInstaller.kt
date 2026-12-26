@@ -3413,22 +3413,92 @@ object LiquidGlassInstaller {
         return false
     }
 
-    private fun os3ViewSubtreeHasUnmeasuredScroll(root: View): Boolean {
-        if (root.getVisibility() != View.VISIBLE) {
-            // GONE/INVISIBLE 子树（如数据页头部游戏卡内折叠的占位滚动容器）不是未就绪证据。
+    private fun os3IsLoadingSignalView(view: View): Boolean {
+        val names = ArrayList<String>(2)
+        try {
+            val simple = view.javaClass.simpleName
+            if (simple.isNotEmpty()) {
+                names.add(simple)
+            }
+        } catch (ignored: Throwable) {
+        }
+        try {
+            val rawId = view.getId()
+            if (rawId != View.NO_ID) {
+                names.add(view.getResources().getResourceEntryName(rawId))
+            }
+        } catch (ignored: Throwable) {
+        }
+        for (name in names) {
+            val lower = name.lowercase(java.util.Locale.US)
+            if (lower.contains("loading") || lower.contains("progress") ||
+                lower.contains("skeleton") || lower.contains("shimmer")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun os3PageHasVisibleLoadingSignal(
+        root: View,
+        visibilityVisible: Boolean = true,
+        alphaPositive: Boolean = true
+    ): Boolean {
+        val visible = visibilityVisible && root.getVisibility() == View.VISIBLE
+        val alphaOk = alphaPositive && root.getAlpha() > 0f
+        if (!visible || !alphaOk) {
             return false
         }
-        if (root.getWidth() <= 0 && root.getHeight() <= 0
-            && os3IsPotentialVerticalScrollContainer(root)
+        if (root.getWidth() > 0 && root.getHeight() > 0
+            && os3IsLoadingSignalView(root)
         ) {
             return true
         }
-        // 仅允许继续穿过 visibility=VISIBLE 的加载容器（可 alpha<=0），
-        // 只把自身仍为 0x0 的潜在纵向滚动容器判为未就绪；已测量/离屏/横向容器不触发。
         if (root is ViewGroup) {
             for (i in 0 until root.getChildCount()) {
                 val child = root.getChildAt(i) ?: continue
-                if (os3ViewSubtreeHasUnmeasuredScroll(child)) {
+                if (os3PageHasVisibleLoadingSignal(child, visible, alphaOk)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun os3ViewSubtreeHasUnmeasuredScroll(
+        root: View,
+        loadingSignal: Boolean,
+        visibilityVisible: Boolean = true,
+        alphaVisible: Boolean = true
+    ): Boolean {
+        val visible = visibilityVisible && root.getVisibility() == View.VISIBLE
+        val alphaOk = alphaVisible && root.getAlpha() > 0f
+        if (!visible && !loadingSignal) {
+            // 无可见加载信号时，GONE/INVISIBLE 子树内的空占位不触发保持。
+            return false
+        }
+        val potential = os3IsPotentialVerticalScrollContainer(root)
+        if (potential && root.getWidth() > 0 && root.getHeight() > 0
+            && visible && alphaOk
+            && (isOs3KnownVerticalScrollableContent(root)
+                || isOs3FallbackVerticalScrollableContent(root))
+        ) {
+            // 已进入可见有尺寸纵向滚动视口：其内部隐藏/0x0 占位不属于主内容未就绪。
+            return false
+        }
+        if (potential && root.getWidth() <= 0 && root.getHeight() <= 0
+            && (visible || loadingSignal)
+        ) {
+            return true
+        }
+        // 仅可见或存在可见加载信号时穿过隐藏容器，0x0 主滚动容器视为未就绪；
+        // 已测量/离屏/横向容器及静态页无加载信号的 GONE 空容器不触发。
+        if (root is ViewGroup) {
+            for (i in 0 until root.getChildCount()) {
+                val child = root.getChildAt(i) ?: continue
+                if (os3ViewSubtreeHasUnmeasuredScroll(
+                        child, loadingSignal, visible, alphaOk)) {
                     return true
                 }
             }
@@ -3514,7 +3584,8 @@ object LiquidGlassInstaller {
             if (child.getWidth() <= 0 || child.getHeight() <= 0) {
                 return true
             }
-            if (os3ViewSubtreeHasUnmeasuredScroll(child)) {
+            if (os3ViewSubtreeHasUnmeasuredScroll(
+                    child, os3PageHasVisibleLoadingSignal(child))) {
                 return true
             }
         }
