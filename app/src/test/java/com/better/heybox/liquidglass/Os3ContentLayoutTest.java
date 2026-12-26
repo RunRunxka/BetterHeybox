@@ -12,6 +12,16 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ComposeShader;
+import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.Shader;
+import android.graphics.drawable.BitmapDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
@@ -23,6 +33,7 @@ import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -31,7 +42,9 @@ import android.widget.ScrollView;
 
 import com.better.heybox.App;
 import com.better.heybox.HeyboxPrefs;
+import com.better.heybox.liquidglass.os3.Os3BackdropGeometry;
 import com.better.heybox.liquidglass.os3.Os3FloatingBar;
+import com.better.heybox.liquidglass.os3.Os3FloatingColors;
 import com.better.heybox.liquidglass.os3.Os3FloatingMetrics;
 
 import org.junit.After;
@@ -44,7 +57,9 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -4137,6 +4152,1821 @@ public class Os3ContentLayoutTest {
         assertFalse(dataViewport.getClipToPadding());
     }
 
+    // ==================== OS3 胶囊内真实取样与基础模糊 ====================
+
+    @Test
+    public void os3BackdropGeometryCoversCapsuleAcrossTranslationBand() {
+        float[] densities = {1f, 1.5f, 2f, 3f};
+        for (float density : densities) {
+            int width = 480;
+            int height = 64;
+            int slack = Os3BackdropGeometry.maxTranslationPx(density);
+            float baseLeft = 300.5f;
+            float baseTop = 1692.25f;
+            int[] rect = Os3BackdropGeometry.captureRect(
+                    baseLeft, baseTop, width, height, density);
+            int rootWidth = rect[2] - rect[0];
+            int rootHeight = rect[3] - rect[1];
+            int bitmapWidth = Os3BackdropGeometry.sampleWidth(rootWidth);
+            int bitmapHeight = Os3BackdropGeometry.sampleHeight(rootHeight);
+            float scaleX = bitmapWidth / (float) rootWidth;
+            float scaleY = bitmapHeight / (float) rootHeight;
+            assertTrue(bitmapWidth > 0 && bitmapHeight > 0);
+            int radius = Os3BackdropGeometry.blurRadiusPx(density);
+            assertTrue(radius >= 1);
+            float supportRoot = 3f * radius / Os3BackdropGeometry.SAMPLE_SCALE;
+            assertTrue("模糊余量应覆盖三遍模糊核支撑",
+                    Os3BackdropGeometry.padPx(density) > supportRoot);
+            for (float tx : new float[]{-slack, 0f, slack}) {
+                assertTrue("取样矩形应覆盖牵引后胶囊左缘",
+                        rect[0] <= baseLeft + tx);
+                assertTrue("取样矩形应覆盖牵引后胶囊右缘",
+                        rect[2] >= baseLeft + tx + width);
+                assertTrue("取样矩形应覆盖胶囊顶边", rect[1] <= baseTop);
+                assertTrue("取样矩形应覆盖胶囊底边",
+                        rect[3] >= baseTop + height);
+                assertTrue("牵引极值左缘仍保留核支撑余量",
+                        baseLeft + tx - rect[0] >= supportRoot);
+                assertTrue("牵引极值右缘仍保留核支撑余量",
+                        rect[2] - (baseLeft + tx + width) >= supportRoot);
+                assertTrue("胶囊顶缘仍保留核支撑余量",
+                        baseTop - rect[1] >= supportRoot);
+                assertTrue("胶囊底缘仍保留核支撑余量",
+                        rect[3] - (baseTop + height) >= supportRoot);
+                float translate = Os3BackdropGeometry.drawTranslateX(
+                        rect[0], baseLeft, tx);
+                assertTrue("牵引后映射左上仍在取样位图内",
+                        -translate * scaleX >= -1f);
+                assertTrue("牵引后映射右下仍在取样位图内",
+                        (-translate + width) * scaleX <= bitmapWidth + 1f);
+                assertTrue(Os3BackdropGeometry.blurAllowed(tx, 0f, density));
+            }
+            assertTrue(Os3BackdropGeometry.drawTranslateY(
+                    rect[1], baseTop, 0f) <= 0f);
+            assertTrue(scaleY > 0f);
+        }
+        assertFalse(Os3BackdropGeometry.blurAllowed(100f, 0f, 2f));
+        assertFalse(Os3BackdropGeometry.blurAllowed(0f, -100f, 2f));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropCaptureAlignsCapsuleRectWithContentCoordinates() throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        int red = Color.rgb(240, 20, 20);
+        int blue = Color.rgb(20, 40, 240);
+        SplitColorView pattern = new SplitColorView(
+                activity, root.getWidth() / 2, red, blue);
+        replaceWithPatternScroll(fixture, pattern,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        assertNotNull(bar);
+        drawBarBitmap(bar);
+        assertTrue("安全穿底生效时应生成模糊帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        float density = root.getResources().getDisplayMetrics().density;
+        float baseLeft = rootX(bar, root) - bar.getTranslationX();
+        float baseTop = rootY(bar, root) - bar.getTranslationY();
+        int[] expected = Os3BackdropGeometry.captureRect(
+                baseLeft, baseTop, bar.getWidth(), bar.getHeight(), density);
+        assertEquals(expected[0], getOs3Int(bar, "mCaptureLeft"));
+        assertEquals(expected[1], getOs3Int(bar, "mCaptureTop"));
+        assertEquals(baseLeft, getOs3FloatField(bar, "mCaptureBaseLeft"), 0.01f);
+        assertEquals(baseTop, getOs3FloatField(bar, "mCaptureBaseTop"), 0.01f);
+        Bitmap frame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(frame);
+        assertEquals(Os3BackdropGeometry.sampleWidth(expected[2] - expected[0]),
+                frame.getWidth());
+        assertEquals(Os3BackdropGeometry.sampleHeight(expected[3] - expected[1]),
+                frame.getHeight());
+
+        float scaleX = getOs3FloatField(bar, "mCaptureScaleX");
+        float scaleY = getOs3FloatField(bar, "mCaptureScaleY");
+        float barLeftRoot = rootX(bar, root);
+        float barTopRoot = rootY(bar, root);
+        int leftX = Math.round((barLeftRoot + bar.getWidth() * 0.2f
+                - expected[0]) * scaleX);
+        int rightX = Math.round((barLeftRoot + bar.getWidth() * 0.8f
+                - expected[0]) * scaleX);
+        int midY = Math.round((barTopRoot + bar.getHeight() * 0.5f
+                - expected[1]) * scaleY);
+        assertEquals("取样左半应按 root 坐标对齐内容红色", red,
+                frame.getPixel(leftX, midY));
+        assertEquals("取样右半应按 root 坐标对齐内容蓝色", blue,
+                frame.getPixel(rightX, midY));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropDrawAlignsWithWholeBarTranslation() throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        int red = Color.rgb(240, 20, 20);
+        int blue = Color.rgb(20, 40, 240);
+        SplitColorView pattern = new SplitColorView(
+                activity, root.getWidth() / 2, red, blue);
+        replaceWithPatternScroll(fixture, pattern,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawBarBitmap(bar);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        float density = root.getResources().getDisplayMetrics().density;
+        int maxShift = Os3BackdropGeometry.maxTranslationPx(density);
+        assertTrue(maxShift > 0);
+        int sampleLocalX = bar.getWidth() / 2
+                - Math.max(1, Math.round(maxShift * 0.6f));
+        int sampleLocalY = Math.round(10f * density);
+
+        bar.setTranslationX(0f);
+        Bitmap rest = drawRootBitmap(root);
+        int restX = Math.round(rootX(bar, root) + sampleLocalX);
+        int restY = Math.round(rootY(bar, root) + sampleLocalY);
+        int restPixel = rest.getPixel(restX, restY);
+        assertTrue("胶囊居中时中心左侧应取到红色内容: "
+                        + Integer.toHexString(restPixel),
+                Color.red(restPixel) > Color.blue(restPixel) + 4);
+
+        bar.setTranslationX(maxShift);
+        Bitmap shifted = drawRootBitmap(root);
+        int shiftedX = Math.round(rootX(bar, root) + sampleLocalX);
+        int shiftedY = Math.round(rootY(bar, root) + sampleLocalY);
+        int shiftedPixel = shifted.getPixel(shiftedX, shiftedY);
+        assertTrue("整栏牵引后同一局部位置应对齐偏移后的蓝色内容: "
+                        + Integer.toHexString(shiftedPixel),
+                Color.blue(shiftedPixel) > Color.red(shiftedPixel) + 4);
+        bar.setTranslationX(0f);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropSamplesOnlyContentAndExcludesGlassLayers() throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        int contentColor = Color.rgb(0, 200, 80);
+        View solid = new View(activity);
+        solid.setBackgroundColor(contentColor);
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+
+        FrameLayout tips = new FrameLayout(activity);
+        tips.setId(FakeIdResourcesShadow.ID_TIPS);
+        tips.setBackgroundColor(Color.rgb(255, 0, 255));
+        root.addView(tips, new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        float density = root.getResources().getDisplayMetrics().density;
+        int midSize = Math.round(48f * density);
+        View midTab = new FixedSizeView(activity, midSize, midSize);
+        midTab.setId(FakeIdResourcesShadow.ID_MID_TAB);
+        midTab.setBackgroundColor(Color.rgb(255, 0, 0));
+        root.addView(midTab, new RelativeLayout.LayoutParams(midSize, midSize));
+
+        View video = new View(activity);
+        video.setId(FakeIdResourcesShadow.ID_VIDEO_FULL);
+        video.setBackgroundColor(Color.rgb(255, 255, 0));
+        root.addView(video, new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        assertSame("视频浮层应保留在宿主之上", root, video.getParent());
+        assertSame("提示层应挂入宿主", fixture.host, tips.getParent());
+        assertNotNull("发布键应完成挂载", midTab.getParent());
+        drawBarBitmap(bar);
+        assertTrue("安全穿底生效时应生成模糊帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap frame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(frame);
+        int contentPixels = 0;
+        for (int y = 0; y < frame.getHeight(); y++) {
+            for (int x = 0; x < frame.getWidth(); x++) {
+                int pixel = frame.getPixel(x, y);
+                assertTrue("取样不得混入胶囊/发布键/提示层/视频浮层/自身反馈: "
+                                + Integer.toHexString(pixel),
+                        Color.red(pixel) < 20);
+                if (Color.green(pixel) >= 150) {
+                    contentPixels++;
+                }
+            }
+        }
+        assertTrue("真实内容应进入取样", contentPixels > 0);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropRevokesFrameAndFallsBackToSolidOnFailure() throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        View staticPage = new View(activity);
+        staticPage.setBackgroundColor(Color.rgb(0, 180, 90));
+        content.addView(staticPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        int sampleX = barBackgroundSampleX(bar);
+        int sampleY = barBackgroundSampleY(bar);
+        int container = Os3FloatingColors.resolve(activity).getContainerColor();
+        Bitmap staticBitmap = drawBarBitmap(bar);
+        assertFalse("静态页安全穿底未生效不得保留模糊帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("静态页应保持实色 container",
+                container, staticBitmap.getPixel(sampleX, sampleY));
+
+        View solid = new View(activity);
+        solid.setBackgroundColor(Color.rgb(0, 200, 80));
+        content.removeView(staticPage);
+        TrackingScrollView scroll = new TrackingScrollView(activity);
+        scroll.setClipToPadding(true);
+        scroll.setFillViewport(true);
+        scroll.addView(solid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.max(4000, root.getHeight() * 4)));
+        content.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        drawBarBitmap(bar);
+        assertTrue("切到列表页应重新取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        int activePixel = drawBarBitmap(bar).getPixel(sampleX, sampleY);
+        assertTrue("启用取样后应呈现内容模糊而非纯实色: "
+                        + Integer.toHexString(activePixel),
+                container != activePixel);
+
+        View staticAgain = new View(activity);
+        staticAgain.setBackgroundColor(Color.rgb(200, 150, 40));
+        content.removeView(scroll);
+        content.addView(staticAgain, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        assertFalse("页面切换后必须立即撤销旧模糊帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("页面切换后不得残留旧内容帧",
+                container, drawBarBitmap(bar).getPixel(sampleX, sampleY));
+
+        content.removeView(staticAgain);
+        content.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        drawBarBitmap(bar);
+        assertTrue("返回列表页应恢复取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        content.setVisibility(View.GONE);
+        layoutOnce(fixture);
+        assertFalse("内容源不可见时立即撤销模糊帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("源失效应退回实色",
+                container, drawBarBitmap(bar).getPixel(sampleX, sampleY));
+
+        content.setVisibility(View.VISIBLE);
+        reflow(fixture);
+        drawBarBitmap(bar);
+        assertTrue("源恢复后重新取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        View throwing = new ThrowingView(activity);
+        content.addView(throwing, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        reflow(fixture);
+        Bitmap failedCapture = drawBarBitmap(bar);
+        assertFalse("取样失败必须撤销模糊帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("取样失败应退回实色",
+                container, failedCapture.getPixel(sampleX, sampleY));
+
+        int requestsBefore = getOs3Int(bar, "mBackdropRequestCount");
+        content.removeView(throwing);
+        dispatchPreDraw(fixture);
+        assertTrue("源恢复变化应触发独立重采请求",
+                getOs3Int(bar, "mBackdropRequestCount") > requestsBefore);
+        assertTrue("VTO 预绘制回调应同步标脏栏", bar.isDirty());
+        assertFalse("源恢复事件应先撤销失效帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap recovered = drawBarBitmap(bar);
+        assertTrue("取样失败后源变化应自动恢复取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        int recoveredPixel = recovered.getPixel(sampleX, sampleY);
+        assertTrue("自动恢复后应重新呈现内容模糊而非实色",
+                container != recoveredPixel);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropBlursInsideCapsuleFollowsScrollAndKeepsOutsideSharp()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        float density = root.getResources().getDisplayMetrics().density;
+        int band = Math.max(24, Math.round(40f * density));
+        StripePatternView stripes = new StripePatternView(activity, band);
+        TrackingScrollView scroll = replaceWithPatternScroll(fixture, stripes,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        assertTrue(bar.getHeight() > 0);
+        float barTopRoot = rootY(bar, root);
+        int capsuleCenterY = Math.round(barTopRoot + bar.getHeight() / 2f);
+        int contentTop = 0;
+        int k = (int) Math.ceil((capsuleCenterY - contentTop) / (double) band);
+        int alignScroll = k * band - (capsuleCenterY - contentTop);
+        if (alignScroll < 0) {
+            alignScroll += band;
+        }
+        scroll.scrollTo(0, alignScroll);
+        dispatchScrollChanged(fixture);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertFalse("内容滚动事件应立即使旧帧失效",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap aligned = drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        View tab1 = bar.tabViewAt(1);
+        int insideX = Math.round(rootX(bar, root)
+                + tab1.getLeft() + Math.max(1, tab1.getWidth() / 4));
+        int outsideX = 1;
+        int span = Math.max(12, Math.round(12f * density));
+        int insideIntermediate = countIntermediate(
+                aligned, insideX, capsuleCenterY - span, capsuleCenterY + span);
+        int outsideIntermediate = countIntermediate(
+                aligned, outsideX, capsuleCenterY - span, capsuleCenterY + span);
+        assertTrue("胶囊内条纹应被模糊为渐变过渡: inside=" + insideIntermediate
+                        + " outside=" + outsideIntermediate,
+                insideIntermediate >= outsideIntermediate + 3
+                        && insideIntermediate >= 3);
+        assertTrue("胶囊外条纹应保持清晰锐利: outside=" + outsideIntermediate,
+                outsideIntermediate <= 2);
+
+        int sampleX = insideX;
+        int sampleY = capsuleCenterY - band / 2;
+        int before = aligned.getPixel(sampleX, sampleY);
+        int prevScroll = scroll.getScrollY();
+        scroll.scrollTo(0, prevScroll + band);
+        dispatchScrollChanged(fixture);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertFalse("滚动后不得保留旧模糊帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap moved = drawRootBitmap(root);
+        assertTrue("重绘后应按新内容重新取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        int after = moved.getPixel(sampleX, sampleY);
+        assertTrue("内容移动后胶囊内颜色应随条纹反转: before="
+                        + Integer.toHexString(before) + " after="
+                        + Integer.toHexString(after),
+                Math.abs(luminance(before) - luminance(after)) >= 40);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void os3BackdropReleasedOnUninstall() throws Exception {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawBarBitmap(bar);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap frame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(frame);
+        assertNotNull(getOs3Field(bar, "mBackdropSource"));
+        assertNotNull(getOs3Field(bar, "mBackdropRoot"));
+        assertNotNull(getOs3Field(bar, "mBackdropCanvas"));
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(fixture.root);
+        assertNull(getInstallerField("sSnapshot"));
+        assertNull("卸载应释放取样位图", getOs3Field(bar, "mBackdropBitmap"));
+        assertNull("卸载应释放取样画布", getOs3Field(bar, "mBackdropCanvas"));
+        assertNull("卸载应释放内容源引用", getOs3Field(bar, "mBackdropSource"));
+        assertNull("卸载应释放根引用", getOs3Field(bar, "mBackdropRoot"));
+        assertNull("卸载应释放排除层引用", getOs3Field(bar, "mBackdropExcluded"));
+        assertTrue(frame.isRecycled());
+        assertFalse("卸载后不得保留有效帧", getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertFalse(getOs3Boolean(bar, "mBackdropDirty"));
+        assertNull(getOs3Field(bar, "mBlurPixels"));
+        assertNull(getOs3Field(bar, "mBlurTemp"));
+        dispatchScrollChanged(fixture);
+        dispatchPreDraw(fixture);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull("卸载后回调不得重新绑源",
+                getOs3Field(bar, "mBackdropSource"));
+        assertNull(getOs3Field(bar, "mBackdropBitmap"));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void os3BackdropReleasedOnDestroy() throws Exception {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawBarBitmap(bar);
+        Bitmap frame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(frame);
+        fixture.controller.pause().stop().destroy();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(fixture.activity.isDestroyed());
+        invokePrivate("discardDestroyedSnapshot", new Class<?>[0]);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull(getOs3Field(bar, "mBackdropBitmap"));
+        assertNull(getOs3Field(bar, "mBackdropSource"));
+        assertNull(getOs3Field(bar, "mBackdropRoot"));
+        assertTrue(frame.isRecycled());
+        assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void os3BackdropReleasedOnModeSwitch() throws Exception {
+        Fixture fixture = createFixture(false);
+        installAndLayout(fixture);
+        ViewGroup oldHost = fixture.host;
+        Os3FloatingBar oldBar = fixture.os3Bar;
+        drawBarBitmap(oldBar);
+        Bitmap frame = (Bitmap) getOs3Field(oldBar, "mBackdropBitmap");
+        assertNotNull(frame);
+        HeyboxPrefs.setBoolean(App.KEY_GLASS_OS3_FLOATING_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassStyle(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(fixture.root);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        layoutRoot(fixture.root);
+        ViewGroup newHost = findHost(fixture.root);
+        assertNotNull("切到经典 MIUIX 应挂载新宿主", newHost);
+        assertNotSame(oldHost, newHost);
+        assertNull(oldHost.getParent());
+        assertNull(getOs3Field(oldBar, "mBackdropBitmap"));
+        assertNull(getOs3Field(oldBar, "mBackdropCanvas"));
+        assertNull(getOs3Field(oldBar, "mBackdropSource"));
+        assertNull(getOs3Field(oldBar, "mBackdropRoot"));
+        assertTrue(frame.isRecycled());
+        assertFalse(getOs3Boolean(oldBar, "mBackdropFrameValid"));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropRefreshesOnStaticImageReplaceWithoutLayout()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        int colorA = Color.rgb(30, 90, 220);
+        int colorB = Color.rgb(230, 120, 30);
+        ImageView image = new ImageView(activity);
+        image.setScaleType(ImageView.ScaleType.FIT_XY);
+        image.setImageDrawable(new BitmapDrawable(activity.getResources(),
+                solidBitmap(8, 8, colorA)));
+        replaceWithPatternScroll(fixture, image,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap initial = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(initial);
+        assertEquals(colorA, initial.getPixel(initial.getWidth() / 2,
+                initial.getHeight() / 2));
+        assertFalse("绘制后源应已清理 dirty", fixture.content.isDirty());
+
+        int requestsBefore = getOs3Int(bar, "mBackdropRequestCount");
+        image.setImageDrawable(new BitmapDrawable(activity.getResources(),
+                solidBitmap(8, 8, colorB)));
+        assertTrue("固定尺寸换图应只标记源内容 dirty",
+                fixture.content.isDirty());
+        dispatchPreDraw(fixture);
+        assertTrue("仅源内容变化应触发合帧更新",
+                getOs3Int(bar, "mBackdropRequestCount") > requestsBefore);
+        assertTrue("首帧 VTO 预绘制应同步标脏栏显示列表", bar.isDirty());
+        assertFalse("合帧更新应撤销旧帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        drawRootBitmap(root);
+        assertTrue("合帧后重绘应恢复新帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap replaced = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(replaced);
+        assertEquals(colorB, replaced.getPixel(replaced.getWidth() / 2,
+                replaced.getHeight() / 2));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropRefreshesOnSameSizePageSwitchWithoutLayout()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        int colorA = Color.rgb(200, 40, 40);
+        int colorB = Color.rgb(40, 80, 220);
+        int tall = Math.max(4000, root.getHeight() * 4);
+        FrameLayout pages = new FrameLayout(activity);
+        View pageA = new View(activity);
+        pageA.setBackgroundColor(colorA);
+        View pageB = new View(activity);
+        pageB.setBackgroundColor(colorB);
+        pageB.setVisibility(View.INVISIBLE);
+        pages.addView(pageA, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        pages.addView(pageB, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        TrackingScrollView scroll = replaceWithPatternScroll(fixture, pages, tall);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap first = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertEquals(colorA, first.getPixel(first.getWidth() / 2,
+                first.getHeight() / 2));
+
+        int requestsBefore = getOs3Int(bar, "mBackdropRequestCount");
+        pageA.setVisibility(View.INVISIBLE);
+        pageB.setVisibility(View.VISIBLE);
+        assertTrue("同尺寸切页应只标记源内容 dirty",
+                fixture.content.isDirty());
+        assertTrue("预绘制回调应放行当帧绘制", dispatchPreDraw(fixture));
+        assertTrue("同尺寸切页应触发合帧更新",
+                getOs3Int(bar, "mBackdropRequestCount") > requestsBefore);
+        assertTrue("首帧 VTO 预绘制应同步标脏栏显示列表", bar.isDirty());
+        assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap second = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertEquals(colorB, second.getPixel(second.getWidth() / 2,
+                second.getHeight() / 2));
+        assertEquals("同尺寸切页不应改变内容几何", tall, pages.getHeight());
+        assertEquals(0, scroll.getScrollY());
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropIdleAndCapsuleSelfRedrawDoNotResample()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        View solid = new View(activity);
+        solid.setBackgroundColor(Color.rgb(40, 170, 90));
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        int captures = getOs3Int(bar, "mBackdropCaptureCount");
+        int requests = getOs3Int(bar, "mBackdropRequestCount");
+        assertFalse("空闲栏不应处于待重绘状态", bar.isDirty());
+
+        for (int i = 0; i < 3; i++) {
+            bar.invalidate();
+            dispatchPreDraw(fixture);
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(
+                    200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            drawRootBitmap(root);
+            assertFalse("胶囊自刷新后不应残留待重绘状态", bar.isDirty());
+        }
+        assertEquals("胶囊自身重绘/空闲不得触发重采样", captures,
+                getOs3Int(bar, "mBackdropCaptureCount"));
+        assertEquals("胶囊自身重绘/空闲不得产生重采请求", requests,
+                getOs3Int(bar, "mBackdropRequestCount"));
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        for (int i = 0; i < 3; i++) {
+            dispatchPreDraw(fixture);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertFalse("空闲预绘制不得标脏栏", bar.isDirty());
+        }
+        assertEquals("重复空闲帧不得循环采样", captures,
+                getOs3Int(bar, "mBackdropCaptureCount"));
+        assertEquals(requests, getOs3Int(bar, "mBackdropRequestCount"));
+        assertFalse(getOs3Boolean(bar, "mBackdropDirty"));
+        assertFalse(bar.isDirty());
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropSamplesHardwareBitmapContentAndRecoversAfterReplace()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        int colorA = Color.rgb(20, 180, 90);
+        int colorB = Color.rgb(220, 60, 30);
+        Bitmap hwA = createHardwareBitmap(colorA);
+        Bitmap hwB = createHardwareBitmap(colorB);
+        ImageView image = new ImageView(activity);
+        image.setScaleType(ImageView.ScaleType.FIT_XY);
+        image.setImageDrawable(new BitmapDrawable(activity.getResources(), hwA));
+        replaceWithPatternScroll(fixture, image,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawBarBitmap(bar);
+        assertTrue("HARDWARE 位图内容应成功取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap first = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(first);
+        assertEquals(colorA, first.getPixel(first.getWidth() / 2,
+                first.getHeight() / 2));
+
+        int requestsBefore = getOs3Int(bar, "mBackdropRequestCount");
+        image.setImageDrawable(new BitmapDrawable(activity.getResources(), hwB));
+        assertTrue("替换 HARDWARE 图应标记源内容 dirty",
+                fixture.content.isDirty());
+        dispatchPreDraw(fixture);
+        assertTrue("替换 HARDWARE 图应触发合帧更新",
+                getOs3Int(bar, "mBackdropRequestCount") > requestsBefore);
+        assertTrue("首帧 VTO 预绘制应同步标脏栏显示列表", bar.isDirty());
+        assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+        drawBarBitmap(bar);
+        assertTrue("替换 HARDWARE 图后应自动恢复取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap second = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(second);
+        assertEquals(colorB, second.getPixel(second.getWidth() / 2,
+                second.getHeight() / 2));
+        hwA.recycle();
+        hwB.recycle();
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropExcludesNestedVideoWithoutMutatingHostVisibility()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        float density = root.getResources().getDisplayMetrics().density;
+        int green = Color.rgb(0, 200, 80);
+        View solid = new View(activity);
+        solid.setBackgroundColor(green);
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        int bandHeight = Math.max(40, Math.round(32f * density));
+        NestedVisibilityVideo video = new NestedVisibilityVideo(activity);
+        video.setId(FakeIdResourcesShadow.ID_VIDEO_FULL);
+        video.setBackgroundColor(Color.rgb(255, 255, 0));
+        FrameLayout.LayoutParams videoLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                bandHeight,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        videoLp.bottomMargin = Math.round(30f * density);
+        fixture.content.addView(video, videoLp);
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        assertSame("嵌套视频应位于内容源内", fixture.content, video.getParent());
+        assertEquals(View.VISIBLE, video.getVisibility());
+        int visibilityChanges = video.visibilityChanges;
+        drawBarBitmap(bar);
+        drawBarBitmap(bar);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap frame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(frame);
+        assertEquals("取样不得修改嵌套视频可见性",
+                View.VISIBLE, video.getVisibility());
+        assertEquals("取样不得触发宿主可见性回调",
+                visibilityChanges, video.visibilityChanges);
+        int greenPixels = 0;
+        for (int y = 0; y < frame.getHeight(); y++) {
+            for (int x = 0; x < frame.getWidth(); x++) {
+                int pixel = frame.getPixel(x, y);
+                assertTrue("排除视频后取样不得混入黄色: "
+                                + Integer.toHexString(pixel),
+                        Color.red(pixel) < 20);
+                if (Color.alpha(pixel) == 255 && Color.green(pixel) == 200) {
+                    greenPixels++;
+                }
+            }
+        }
+        assertTrue("排除视频区域外仍应保留真实内容取样", greenPixels > 0);
+        int videoCenterX = Math.round(rootX(video, root)
+                + video.getWidth() / 2f);
+        int videoCenterY = Math.round(rootY(video, root)
+                + video.getHeight() / 2f);
+        int[] hole = framePointForRoot(bar, videoCenterX, videoCenterY);
+        assertEquals("视频区域应以相邻内容替代而非留下空洞",
+                green, frame.getPixel(hole[0], hole[1]));
+        int sampleX = barBackgroundSampleX(bar);
+        int sampleY = Math.round(videoCenterY - rootY(bar, root));
+        int container = Os3FloatingColors.resolve(activity).getContainerColor();
+        Bitmap rendered = drawBarBitmap(bar);
+        assertTrue("替代内容应参与模糊渲染而非退回实色孔洞",
+                container != rendered.getPixel(sampleX, sampleY));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropReusesBitmapAndBlurBuffersAcrossScroll()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        View solid = new View(activity);
+        solid.setBackgroundColor(Color.rgb(50, 170, 100));
+        TrackingScrollView scroll = replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap firstFrame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        int[] firstPixels = (int[]) getOs3Field(bar, "mBlurPixels");
+        int[] firstTemp = (int[]) getOs3Field(bar, "mBlurTemp");
+        assertNotNull(firstFrame);
+        assertNotNull(firstPixels);
+        assertNotNull(firstTemp);
+        assertTrue(firstPixels.length >= firstFrame.getWidth()
+                * firstFrame.getHeight());
+        assertTrue(firstTemp.length >= firstFrame.getWidth()
+                * firstFrame.getHeight());
+        int captures = getOs3Int(bar, "mBackdropCaptureCount");
+
+        for (int i = 1; i <= 3; i++) {
+            scroll.scrollTo(0, scroll.getScrollY() + 24);
+            dispatchScrollChanged(fixture);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+            drawRootBitmap(root);
+            assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+            assertEquals("每次滚动应只重采一帧", captures + i,
+                    getOs3Int(bar, "mBackdropCaptureCount"));
+            assertSame("滚动取样应复用位图",
+                    firstFrame, getOs3Field(bar, "mBackdropBitmap"));
+            assertSame("滚动模糊应复用像素缓冲",
+                    firstPixels, getOs3Field(bar, "mBlurPixels"));
+            assertSame("滚动模糊应复用临时缓冲",
+                    firstTemp, getOs3Field(bar, "mBlurTemp"));
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void os3BackdropDetachCallbackDoesNotRebindAndReattachRecovers()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        fixture.content.setBackgroundColor(Color.rgb(20, 190, 100));
+        ViewGroup root = fixture.root;
+        ViewTreeObserver rootObserver = root.getViewTreeObserver();
+        int listenersBefore = onPreDrawListenerCount(rootObserver);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        ViewGroup host = fixture.host;
+        assertTrue("安装应注册预绘制观察者",
+                onPreDrawListenerCount(rootObserver) > listenersBefore);
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap firstFrame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(firstFrame);
+        int hostIndex = root.indexOfChild(host);
+        assertTrue(hostIndex >= 0);
+
+        root.removeView(host);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull(host.getParent());
+        assertNull("detach应释放取样位图", getOs3Field(bar, "mBackdropBitmap"));
+        assertNull("detach应释放内容源引用", getOs3Field(bar, "mBackdropSource"));
+        assertNull("detach应释放根引用", getOs3Field(bar, "mBackdropRoot"));
+        assertNull("detach应释放取样画布", getOs3Field(bar, "mBackdropCanvas"));
+        assertNull("detach应注销预绘制观察者",
+                getOs3Field(bar, "mBackdropListenerObserver"));
+        assertEquals("detach后原 observer 不应残留预绘制监听",
+                listenersBefore, onPreDrawListenerCount(rootObserver));
+        assertTrue(firstFrame.isRecycled());
+        assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        dispatchScrollChanged(fixture);
+        dispatchPreDraw(fixture);
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull("脱离后的残留回调不得重新绑源",
+                getOs3Field(bar, "mBackdropSource"));
+        assertNull(getOs3Field(bar, "mBackdropRoot"));
+        assertNull(getOs3Field(bar, "mBackdropBitmap"));
+        assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+
+        root.addView(host, hostIndex);
+        assertTrue("重挂应恢复预绘制观察者",
+                onPreDrawListenerCount(rootObserver) > listenersBefore);
+        layoutRoot(root);
+        root.getViewTreeObserver().dispatchOnGlobalLayout();
+        layoutRoot(root);
+        drawRootBitmap(root);
+        assertTrue("重挂后应恢复取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap secondFrame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertNotNull(secondFrame);
+        assertNotSame("重挂应重新分配位图", firstFrame, secondFrame);
+        assertNotNull(getOs3Field(bar, "mBackdropSource"));
+        assertNotNull(getOs3Field(bar, "mBackdropRoot"));
+        assertNotNull(getOs3Field(bar, "mBackdropCanvas"));
+
+        int requestsBefore = getOs3Int(bar, "mBackdropRequestCount");
+        int newColor = Color.rgb(230, 70, 40);
+        fixture.content.setBackgroundColor(newColor);
+        dispatchPreDraw(fixture);
+        assertTrue("观察者重挂后源变化应触发新请求",
+                getOs3Int(bar, "mBackdropRequestCount") > requestsBefore);
+        assertTrue("观察者重挂后预绘制应同步标脏栏", bar.isDirty());
+        drawBarBitmap(bar);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap thirdFrame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        assertEquals("重挂后的观察者应驱动首帧重采",
+                newColor, thirdFrame.getPixel(
+                        thirdFrame.getWidth() / 2, thirdFrame.getHeight() / 2));
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(root);
+        assertNull(getInstallerField("sSnapshot"));
+        assertNull(getOs3Field(bar, "mBackdropSource"));
+        assertNull(getOs3Field(bar, "mBlurPixels"));
+        assertNull(getOs3Field(bar, "mBlurTemp"));
+        dispatchScrollChanged(fixture);
+        dispatchPreDraw(fixture);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull("卸载后回调不得重新绑源",
+                getOs3Field(bar, "mBackdropSource"));
+        assertNull(getOs3Field(bar, "mBackdropBitmap"));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropSourceAlphaChangeRevokesSameFrameAndRecovers()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        View solid = new View(activity);
+        solid.setBackgroundColor(Color.rgb(40, 170, 90));
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        int captures = getOs3Int(bar, "mBackdropCaptureCount");
+        int requests = getOs3Int(bar, "mBackdropRequestCount");
+        int sampleX = barBackgroundSampleX(bar);
+        int sampleY = barBackgroundSampleY(bar);
+        int container = Os3FloatingColors.resolve(activity).getContainerColor();
+        assertTrue(container != drawBarBitmap(bar).getPixel(sampleX, sampleY));
+
+        fixture.content.setAlpha(0f);
+        dispatchPreDraw(fixture);
+        assertTrue("alpha=0 源变化应同步标脏栏", bar.isDirty());
+        assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("alpha=0 当帧应撤回实色",
+                container, drawBarBitmap(bar).getPixel(sampleX, sampleY));
+        assertEquals("alpha=0 不应额外请求采样", requests,
+                getOs3Int(bar, "mBackdropRequestCount"));
+        assertEquals("alpha=0 不应额外采样", captures,
+                getOs3Int(bar, "mBackdropCaptureCount"));
+
+        fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNotNull("alpha=0 全局布局不得解绑内容源",
+                getOs3Field(bar, "mBackdropSource"));
+        assertNotNull("alpha=0 全局布局不得移除源观察者",
+                getOs3Field(bar, "mBackdropListenerObserver"));
+        assertNotNull(getOs3Field(bar, "mBackdropCanvas"));
+        dispatchPreDraw(fixture);
+        assertFalse(getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("alpha=0 全局布局后仍为实色",
+                container, drawBarBitmap(bar).getPixel(sampleX, sampleY));
+
+        fixture.content.setAlpha(1f);
+        dispatchPreDraw(fixture);
+        assertTrue("仅恢复 alpha 后预绘制应同步标脏栏", bar.isDirty());
+        Bitmap restored = drawBarBitmap(bar);
+        assertTrue("仅恢复 alpha 后首帧应重新取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertTrue("alpha 恢复应重新呈现内容模糊",
+                container != restored.getPixel(sampleX, sampleY));
+        assertTrue(getOs3Int(bar, "mBackdropRequestCount") > requests);
+
+        fixture.content.setAlpha(0.5f);
+        dispatchPreDraw(fixture);
+        assertTrue("alpha 变化应同步标脏栏", bar.isDirty());
+        drawBarBitmap(bar);
+        assertTrue("部分 alpha 应重新取样",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap partial = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        int alpha = Color.alpha(partial.getPixel(
+                partial.getWidth() / 2, partial.getHeight() / 2));
+        assertTrue("捕获应遵循源 alpha: " + alpha,
+                alpha > 0 && alpha < 255);
+        fixture.content.setAlpha(1f);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropSkipsHardwareBitmapShaderAndTiledDrawable()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        float density = root.getResources().getDisplayMetrics().density;
+        int green = Color.rgb(0, 200, 80);
+        View solid = new View(activity);
+        solid.setBackgroundColor(green);
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        int bandHeight = Math.max(40, Math.round(28f * density));
+        Bitmap hwYellow = createHardwareBitmap(
+                8, 8, Color.rgb(255, 255, 0));
+        Bitmap hwBlue = createHardwareBitmap(
+                8, 8, Color.rgb(30, 60, 255));
+        ImageView tiled = new ImageView(activity);
+        tiled.setScaleType(ImageView.ScaleType.FIT_XY);
+        tiled.setImageDrawable(tiledDrawable(activity, hwYellow));
+        FrameLayout.LayoutParams tiledLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, bandHeight,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        tiledLp.bottomMargin = Math.round(48f * density);
+        fixture.content.addView(tiled, tiledLp);
+        ShaderRectView shaderView = new ShaderRectView(activity, hwBlue);
+        FrameLayout.LayoutParams shaderLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, bandHeight,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        shaderLp.bottomMargin = Math.round(18f * density);
+        fixture.content.addView(shaderView, shaderLp);
+        ComposeShaderRectView composeView = new ComposeShaderRectView(
+                activity, hwBlue, hwYellow);
+        FrameLayout.LayoutParams composeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, bandHeight,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        composeLp.bottomMargin = Math.round(18f * density);
+        fixture.content.addView(composeView, composeLp);
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawBarBitmap(bar);
+        assertTrue("HARDWARE shader 不得导致整帧退回",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap frame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        int greenPixels = 0;
+        for (int y = 0; y < frame.getHeight(); y++) {
+            for (int x = 0; x < frame.getWidth(); x++) {
+                int pixel = frame.getPixel(x, y);
+                assertTrue("跳过 HARDWARE shader 后不得混入着色: "
+                                + Integer.toHexString(pixel),
+                        Color.red(pixel) < 20 && Color.blue(pixel) < 120);
+                if (Color.alpha(pixel) == 255 && Color.green(pixel) == 200) {
+                    greenPixels++;
+                }
+            }
+        }
+        assertTrue("跳过 shader 绘制应保留其余真实内容", greenPixels > 0);
+
+        Bitmap swCyan = solidBitmap(8, 8, Color.rgb(0, 220, 240));
+        tiled.setImageDrawable(tiledDrawable(activity, swCyan));
+        shaderView.setPlainColor(Color.rgb(240, 20, 20));
+        assertTrue(fixture.content.isDirty());
+        dispatchPreDraw(fixture);
+        assertTrue("软件着色替换应同步标脏栏", bar.isDirty());
+        drawBarBitmap(bar);
+        assertTrue("替换软件内容后应恢复有效帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap updated = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        boolean hasRed = false;
+        boolean hasCyan = false;
+        for (int y = 0; y < updated.getHeight(); y++) {
+            for (int x = 0; x < updated.getWidth(); x++) {
+                int pixel = updated.getPixel(x, y);
+                if (Color.red(pixel) > 120
+                        && Color.red(pixel) > Color.green(pixel) + 30) {
+                    hasRed = true;
+                }
+                if (Color.blue(pixel) > 120
+                        && Color.green(pixel) > 100
+                        && Color.red(pixel) < 80) {
+                    hasCyan = true;
+                }
+            }
+        }
+        assertTrue("替换后软件纯色/平铺内容应恢复绘制",
+                hasRed && hasCyan);
+        hwYellow.recycle();
+        hwBlue.recycle();
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropDrawsSoftwareTiledAndBitmapShaderNormally()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        float density = root.getResources().getDisplayMetrics().density;
+        View solid = new View(activity);
+        solid.setBackgroundColor(Color.rgb(0, 200, 80));
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        int bandHeight = Math.max(40, Math.round(28f * density));
+        Bitmap swYellow = solidBitmap(8, 8, Color.rgb(255, 220, 0));
+        Bitmap swBlue = solidBitmap(8, 8, Color.rgb(0, 80, 255));
+        ImageView tiled = new ImageView(activity);
+        tiled.setScaleType(ImageView.ScaleType.FIT_XY);
+        tiled.setImageDrawable(tiledDrawable(activity, swYellow));
+        FrameLayout.LayoutParams tiledLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, bandHeight,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        tiledLp.bottomMargin = Math.round(48f * density);
+        fixture.content.addView(tiled, tiledLp);
+        ShaderRectView shaderView = new ShaderRectView(activity, swBlue);
+        FrameLayout.LayoutParams shaderLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, bandHeight,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        shaderLp.bottomMargin = Math.round(18f * density);
+        fixture.content.addView(shaderView, shaderLp);
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawBarBitmap(bar);
+        assertTrue("软件 BitmapShader 正常绘制不得整帧失败",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap frame = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        boolean hasYellow = false;
+        boolean hasBlue = false;
+        for (int y = 0; y < frame.getHeight(); y++) {
+            for (int x = 0; x < frame.getWidth(); x++) {
+                int pixel = frame.getPixel(x, y);
+                if (Color.red(pixel) > 170 && Color.green(pixel) > 150
+                        && Color.blue(pixel) < 80) {
+                    hasYellow = true;
+                }
+                if (Color.blue(pixel) > 150 && Color.red(pixel) < 80) {
+                    hasBlue = true;
+                }
+            }
+        }
+        assertTrue("软件平铺 BitmapDrawable 应正常显示", hasYellow);
+        assertTrue("软件 BitmapShader 应正常显示", hasBlue);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropHardwareCopyRespectsSizeAndTotalBudget()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        View solid = new View(activity);
+        solid.setBackgroundColor(Color.rgb(0, 200, 80));
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        HardwareDrawView drawView = new HardwareDrawView(activity);
+        fixture.content.addView(drawView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawBarBitmap(bar);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Object canvas = getOs3Field(bar, "mBackdropCanvas");
+        assertNotNull(canvas);
+        Canvas backdropCanvas = (Canvas) canvas;
+
+        Bitmap oversized = createHardwareBitmap(800, 800, Color.rgb(255, 0, 0));
+        drawView.setBitmaps(java.util.Arrays.asList(oversized));
+        fixture.content.invalidate();
+        dispatchPreDraw(fixture);
+        drawBarBitmap(bar);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("超过单图上限应跳过复制", 0L,
+                longField(backdropCanvas, "mCacheBytes"));
+        assertEquals("超过单图上限不应分配副本", 0L,
+                longField(backdropCanvas, "mCopyCount"));
+
+        Bitmap a = createHardwareBitmap(600, 600, Color.rgb(220, 40, 40));
+        Bitmap b = createHardwareBitmap(600, 600, Color.rgb(40, 80, 220));
+        Bitmap c = createHardwareBitmap(600, 600, Color.rgb(40, 200, 80));
+        drawView.setBitmaps(java.util.Arrays.asList(a, b, c));
+        fixture.content.invalidate();
+        dispatchPreDraw(fixture);
+        drawBarBitmap(bar);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        long bytes = longField(backdropCanvas, "mCacheBytes");
+        assertTrue("缓存总字节应受预算约束: " + bytes,
+                bytes > 0L && bytes <= 4L * 1024L * 1024L);
+        Object copies = objectField(backdropCanvas, "mHardwareCopies");
+        Object order = objectField(backdropCanvas, "mCacheOrder");
+        assertTrue(copies instanceof java.util.Map
+                && ((java.util.Map<?, ?>) copies).size() <= 2);
+        assertTrue(order instanceof List
+                && ((List<?>) order).size() <= 2);
+        long copyCount = longField(backdropCanvas, "mCopyCount");
+        assertTrue("4MiB预算下三张同序图最多复制两张: " + copyCount,
+                copyCount > 0L && copyCount <= 2L);
+        for (int round = 0; round < 3; round++) {
+            fixture.content.invalidate();
+            dispatchPreDraw(fixture);
+            drawBarBitmap(bar);
+            assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+            assertEquals("多轮同序采样不得重复分配副本",
+                    copyCount, longField(backdropCanvas, "mCopyCount"));
+            assertEquals("多轮同序采样缓存字节应稳定",
+                    bytes, longField(backdropCanvas, "mCacheBytes"));
+            assertTrue(((java.util.Map<?, ?>) copies).size() <= 2);
+        }
+        oversized.recycle();
+        a.recycle();
+        b.recycle();
+        c.recycle();
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void os3BackdropSourceDetachUnregistersOriginalObserver()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        ViewGroup root = fixture.root;
+        ViewTreeObserver rootObserver = root.getViewTreeObserver();
+        int listenersBefore = onPreDrawListenerCount(rootObserver);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertTrue("安装应注册源变化 PreDrawListener",
+                onPreDrawListenerCount(rootObserver) > listenersBefore);
+
+        View content = fixture.content;
+        root.removeView(content);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        ViewTreeObserver detachedObserver = content.getViewTreeObserver();
+        assertNotSame(rootObserver, detachedObserver);
+
+        HeyboxPrefs.setBoolean(App.KEY_LIQUID_GLASS, false);
+        HeyboxPrefs.setBoolean(App.KEY_MIUIX_BOTTOM_BAR, false);
+        GlassConfig.load(fixture.activity);
+        LiquidGlassInstaller.applyGlassEnabled(fixture.activity);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layoutRoot(root);
+        assertNull(getInstallerField("sSnapshot"));
+        assertEquals("源先脱窗时卸载必须从原注册 observer 注销",
+                listenersBefore, onPreDrawListenerCount(rootObserver));
+        assertEquals("不得向源的新 observer 误注册",
+                0, onPreDrawListenerCount(detachedObserver));
+        assertNull(getOs3Field(bar, "mBackdropListenerObserver"));
+        assertNull(getOs3Field(bar, "mBackdropListenerSource"));
+        assertNull(getOs3Field(bar, "mBackdropSource"));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropVideoExclusionTracksTransformAndKeepsUnderlyingContent()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        float density = root.getResources().getDisplayMetrics().density;
+        int green = Color.rgb(0, 200, 80);
+        View solid = new View(activity);
+        solid.setBackgroundColor(green);
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        int videoWidth = Math.round(160f * density);
+        int videoHeight = Math.max(40, Math.round(24f * density));
+        NestedVisibilityVideo video = new NestedVisibilityVideo(activity);
+        video.setId(FakeIdResourcesShadow.ID_VIDEO_FULL);
+        video.setBackgroundColor(Color.rgb(255, 255, 0));
+        FrameLayout videoContainer = new FrameLayout(activity);
+        videoContainer.addView(video, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                videoWidth, videoHeight,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        lp.bottomMargin = Math.round(30f * density);
+        fixture.content.addView(videoContainer, lp);
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        assertTrue("视频应位于嵌套祖先内", isDescendantOfView(video, videoContainer));
+
+        videoContainer.setScaleX(1.2f);
+        videoContainer.setScaleY(1.2f);
+        videoContainer.setTranslationX(Math.round(80f * density));
+        videoContainer.setTranslationY(-Math.round(6f * density));
+        video.setScaleX(1.4f);
+        video.setScaleY(1.4f);
+        video.setTranslationX(Math.round(30f * density));
+        dispatchPreDraw(fixture);
+        assertTrue(bar.isDirty());
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap transformed = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        int greenPixels = 0;
+        for (int y = 0; y < transformed.getHeight(); y++) {
+            for (int x = 0; x < transformed.getWidth(); x++) {
+                int pixel = transformed.getPixel(x, y);
+                assertTrue("嵌套祖先与自身缩放/平移后视频仍须排除并越过源边缘安全裁切: "
+                                + Integer.toHexString(pixel),
+                        Color.red(pixel) < 20);
+                if (Color.alpha(pixel) == 255 && Color.green(pixel) == 200) {
+                    greenPixels++;
+                }
+            }
+        }
+        assertTrue("嵌套变换后其余内容应保留", greenPixels > 0);
+
+        videoContainer.setTranslationX(0f);
+        videoContainer.setTranslationY(0f);
+        videoContainer.setScaleX(0.5f);
+        videoContainer.setScaleY(0.5f);
+        video.setScaleX(1f);
+        video.setScaleY(1f);
+        video.setTranslationX(0f);
+        dispatchPreDraw(fixture);
+        assertTrue(bar.isDirty());
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        Bitmap shrunk = (Bitmap) getOs3Field(bar, "mBackdropBitmap");
+        int originalLeft = Math.round(rootX(videoContainer, root));
+        int centerY = Math.round(rootY(videoContainer, root)
+                + videoContainer.getHeight() / 2f);
+        int probeRootX = originalLeft + Math.round(4f * density);
+        int[] probe = framePointForRoot(bar, probeRootX, centerY);
+        assertEquals("祖先缩小时不得误删视频实际区域外的下方内容",
+                green, shrunk.getPixel(probe[0], probe[1]));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropIgnoresUnrelatedWindowScroll() throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        float density = root.getResources().getDisplayMetrics().density;
+        View solid = new View(activity);
+        solid.setBackgroundColor(Color.rgb(40, 170, 90));
+        replaceWithPatternScroll(fixture, solid,
+                Math.max(4000, root.getHeight() * 4));
+        TrackingScrollView extra = new TrackingScrollView(activity);
+        extra.setFillViewport(true);
+        extra.addView(new View(activity), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.max(2000, root.getHeight() * 3)));
+        int extraSize = Math.round(60f * density);
+        root.addView(extra, new RelativeLayout.LayoutParams(extraSize, extraSize));
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertTrue("无关滚动容器需可滚动", extra.canScrollVertically(1));
+        int captures = getOs3Int(bar, "mBackdropCaptureCount");
+        int requests = getOs3Int(bar, "mBackdropRequestCount");
+
+        extra.scrollTo(0, Math.max(10, Math.round(20f * density)));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        dispatchScrollChanged(fixture);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(extra.getScrollY() > 0);
+        assertEquals("无关滚动不得触发重采请求", requests,
+                getOs3Int(bar, "mBackdropRequestCount"));
+        assertEquals("无关滚动不得触发重采样", captures,
+                getOs3Int(bar, "mBackdropCaptureCount"));
+        assertTrue("无关滚动不得撤销现有帧",
+                getOs3Boolean(bar, "mBackdropFrameValid"));
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3BackdropRefreshesOnRecyclerViewLikeScrollViaPreDraw()
+            throws Exception {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        float density = root.getResources().getDisplayMetrics().density;
+        int band = Math.max(24, Math.round(40f * density));
+        StripePatternView stripes = new StripePatternView(activity, band);
+        int tall = Math.max(4000, root.getHeight() * 4);
+        RecyclerLikeView recycler = new RecyclerLikeView(activity, stripes, tall);
+        fixture.content.removeView(fixture.scroll);
+        fixture.content.addView(recycler, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        installAndLayout(fixture);
+        Os3FloatingBar bar = fixture.os3Bar;
+        Bitmap initial = drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertTrue("模拟 RecyclerView 滚动容器需可纵向滚动",
+                recycler.canScrollVertically(1));
+        assertEquals("初始不得使用 View.scrollY", 0, recycler.getScrollY());
+        int captures = getOs3Int(bar, "mBackdropCaptureCount");
+        int requests = getOs3Int(bar, "mBackdropRequestCount");
+
+        View tab1 = bar.tabViewAt(1);
+        int sampleX = Math.round(rootX(bar, root)
+                + tab1.getLeft() + Math.max(1, tab1.getWidth() / 4));
+        int sampleY = Math.round(rootY(bar, root) + bar.getHeight() / 2f);
+        int beforeLum = luminance(initial.getPixel(sampleX, sampleY));
+
+        assertTrue("RecyclerView 式滚动应移动内容",
+                recycler.scrollByOffset(band));
+        assertEquals("RecyclerView 式滚动不改 View.scrollY",
+                0, recycler.getScrollY());
+        assertTrue("滚动后源内容应处于 dirty",
+                fixture.content.isDirty());
+        dispatchPreDraw(fixture);
+        assertTrue("预绘制应捕获滚动产生的源变化",
+                getOs3Int(bar, "mBackdropRequestCount") > requests);
+        assertTrue("预绘制应同步标脏栏", bar.isDirty());
+        Bitmap after = drawRootBitmap(root);
+        assertTrue(getOs3Boolean(bar, "mBackdropFrameValid"));
+        assertEquals("首帧应只重采一次", captures + 1,
+                getOs3Int(bar, "mBackdropCaptureCount"));
+        int afterLum = luminance(after.getPixel(sampleX, sampleY));
+        assertTrue("RecyclerView 式滚动后胶囊内画面应随之变化: "
+                        + beforeLum + " -> " + afterLum,
+                Math.abs(beforeLum - afterLum) >= 40);
+    }
+
+    private static Bitmap solidBitmap(int width, int height, int color) {
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(color);
+        return bitmap;
+    }
+
+    private static Bitmap createHardwareBitmap(int color) {
+        return createHardwareBitmap(8, 8, color);
+    }
+
+    private static Bitmap createHardwareBitmap(int width, int height, int color) {
+        Bitmap software = solidBitmap(width, height, color);
+        Bitmap hardware = null;
+        try {
+            hardware = software.copy(Bitmap.Config.HARDWARE, false);
+        } catch (Throwable ignored) {
+        }
+        if (hardware == null || hardware.getConfig() != Bitmap.Config.HARDWARE) {
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                software.compress(Bitmap.CompressFormat.PNG, 100, out);
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inPreferredConfig = Bitmap.Config.HARDWARE;
+                options.inScaled = false;
+                hardware = BitmapFactory.decodeByteArray(
+                        out.toByteArray(), 0, out.size(), options);
+            } catch (Throwable ignored) {
+            }
+        }
+        software.recycle();
+        assertNotNull("测试需创建真实 HARDWARE 位图", hardware);
+        assertEquals("测试需使用真实 HARDWARE 位图",
+                Bitmap.Config.HARDWARE, hardware.getConfig());
+        return hardware;
+    }
+
+    private static BitmapDrawable tiledDrawable(Activity activity, Bitmap bitmap) {
+        BitmapDrawable drawable = new BitmapDrawable(
+                activity.getResources(), bitmap);
+        drawable.setTileModeXY(Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+        return drawable;
+    }
+
+    private static int[] framePointForRoot(
+            Os3FloatingBar bar, float rootX, float rootY) throws Exception {
+        int left = getOs3Int(bar, "mCaptureLeft");
+        int top = getOs3Int(bar, "mCaptureTop");
+        float scaleX = getOs3FloatField(bar, "mCaptureScaleX");
+        float scaleY = getOs3FloatField(bar, "mCaptureScaleY");
+        return new int[]{
+                Math.round((rootX - left) * scaleX),
+                Math.round((rootY - top) * scaleY)
+        };
+    }
+
+    private static int onPreDrawListenerCount(ViewTreeObserver observer)
+            throws Exception {
+        Object listeners = getField(
+                ViewTreeObserver.class, observer, "mOnPreDrawListeners");
+        if (listeners == null) {
+            return 0;
+        }
+        Object data = getField(listeners.getClass(), listeners, "mData");
+        if (data == null && listeners.getClass().getName().contains("CopyOnWrite")) {
+            Method method = listeners.getClass().getDeclaredMethod("getArray");
+            method.setAccessible(true);
+            data = method.invoke(listeners);
+        }
+        return data instanceof List ? ((List<?>) data).size() : 0;
+    }
+
+    private static boolean isDescendantOfView(View view, View ancestor) {
+        ViewParent parent = view == null ? null : view.getParent();
+        while (parent instanceof View) {
+            if (parent == ancestor) {
+                return true;
+            }
+            parent = ((View) parent).getParent();
+        }
+        return false;
+    }
+
+    private static Object objectField(Object target, String name)
+            throws Exception {
+        return getField(target.getClass(), target, name);
+    }
+
+    private static long longField(Object target, String name)
+            throws Exception {
+        return ((Long) objectField(target, name)).longValue();
+    }
+
+    private static boolean getOs3Boolean(Os3FloatingBar bar, String name) throws Exception {
+        return ((Boolean) getOs3Field(bar, name)).booleanValue();
+    }
+
+    private static int getOs3Int(Os3FloatingBar bar, String name) throws Exception {
+        return ((Integer) getOs3Field(bar, name)).intValue();
+    }
+
+    private static Bitmap drawBarBitmap(Os3FloatingBar bar) {
+        int width = Math.max(1, bar.getWidth());
+        int height = Math.max(1, bar.getHeight());
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(Color.TRANSPARENT);
+        bar.draw(new Canvas(bitmap));
+        return bitmap;
+    }
+
+    private static Bitmap drawRootBitmap(ViewGroup root) {
+        int width = Math.max(1, root.getWidth());
+        int height = Math.max(1, root.getHeight());
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(Color.TRANSPARENT);
+        root.draw(new Canvas(bitmap));
+        return bitmap;
+    }
+
+    private static float rootX(View view, View root) {
+        float x = 0f;
+        View current = view;
+        while (current != null && current != root) {
+            x += current.getLeft() + current.getTranslationX();
+            ViewParent parent = current.getParent();
+            if (!(parent instanceof View)) {
+                break;
+            }
+            View parentView = (View) parent;
+            x -= parentView.getScrollX();
+            current = parentView;
+        }
+        return x;
+    }
+
+    private static float rootY(View view, View root) {
+        float y = 0f;
+        View current = view;
+        while (current != null && current != root) {
+            y += current.getTop() + current.getTranslationY();
+            ViewParent parent = current.getParent();
+            if (!(parent instanceof View)) {
+                break;
+            }
+            View parentView = (View) parent;
+            y -= parentView.getScrollY();
+            current = parentView;
+        }
+        return y;
+    }
+
+    private static TrackingScrollView replaceWithPatternScroll(
+            Fixture fixture, View tallChild, int tallHeight) {
+        FrameLayout content = fixture.content;
+        content.removeView(fixture.scroll);
+        TrackingScrollView scroll = new TrackingScrollView(fixture.activity);
+        scroll.setClipToPadding(true);
+        scroll.setFillViewport(true);
+        scroll.addView(tallChild, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, tallHeight));
+        content.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(fixture.root);
+        return scroll;
+    }
+
+    private static int barBackgroundSampleX(Os3FloatingBar bar) {
+        View tab = bar.tabViewAt(1);
+        return tab.getLeft() + Math.max(1, tab.getWidth() / 4);
+    }
+
+    private static int barBackgroundSampleY(Os3FloatingBar bar) {
+        float density = bar.getResources().getDisplayMetrics().density;
+        return Math.round(10f * density);
+    }
+
+    private static int luminance(int color) {
+        return Math.round(0.299f * Color.red(color)
+                + 0.587f * Color.green(color)
+                + 0.114f * Color.blue(color));
+    }
+
+    private static int countIntermediate(Bitmap bitmap, int x, int y0, int y1) {
+        int top = Math.max(0, y0);
+        int bottom = Math.min(bitmap.getHeight() - 1, y1);
+        if (x < 0 || x >= bitmap.getWidth() || bottom <= top) {
+            return 0;
+        }
+        int min = Integer.MAX_VALUE;
+        int max = Integer.MIN_VALUE;
+        for (int y = top; y <= bottom; y++) {
+            int lum = luminance(bitmap.getPixel(x, y));
+            if (lum < min) {
+                min = lum;
+            }
+            if (lum > max) {
+                max = lum;
+            }
+        }
+        int range = max - min;
+        if (range <= 0) {
+            return 0;
+        }
+        int low = min + Math.round(range * 0.15f);
+        int high = max - Math.round(range * 0.15f);
+        int count = 0;
+        for (int y = top; y <= bottom; y++) {
+            int lum = luminance(bitmap.getPixel(x, y));
+            if (lum > low && lum < high) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static final class SplitColorView extends View {
+        private final int mSplitX;
+        private final int mLeftColor;
+        private final int mRightColor;
+        private final Paint mPaint = new Paint();
+
+        SplitColorView(Context context, int splitX, int leftColor, int rightColor) {
+            super(context);
+            mSplitX = splitX;
+            mLeftColor = leftColor;
+            mRightColor = rightColor;
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int width = getWidth();
+            int height = getHeight();
+            int split = Math.max(0, Math.min(mSplitX, width));
+            mPaint.setColor(mLeftColor);
+            canvas.drawRect(0, 0, split, height, mPaint);
+            mPaint.setColor(mRightColor);
+            canvas.drawRect(split, 0, width, height, mPaint);
+        }
+    }
+
+    private static final class StripePatternView extends View {
+        private final int mBandHeight;
+        private final Paint mPaint = new Paint();
+
+        StripePatternView(Context context, int bandHeight) {
+            super(context);
+            mBandHeight = Math.max(1, bandHeight);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int width = getWidth();
+            int height = getHeight();
+            int index = 0;
+            for (int top = 0; top < height; top += mBandHeight) {
+                int bottom = Math.min(height, top + mBandHeight);
+                mPaint.setColor((index & 1) == 0 ? Color.BLACK : Color.WHITE);
+                canvas.drawRect(0, top, width, bottom, mPaint);
+                index++;
+            }
+        }
+    }
+
+    private static final class FixedSizeView extends View {
+        private final int mWidth;
+        private final int mHeight;
+
+        FixedSizeView(Context context, int width, int height) {
+            super(context);
+            mWidth = width;
+            mHeight = height;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            setMeasuredDimension(mWidth, mHeight);
+        }
+    }
+
+    private static final class HardwareDrawView extends View {
+        private final Paint mPaint = new Paint();
+        private List<Bitmap> mBitmaps = new ArrayList<>();
+
+        HardwareDrawView(Context context) {
+            super(context);
+        }
+
+        void setBitmaps(List<Bitmap> bitmaps) {
+            mBitmaps = bitmaps;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            for (Bitmap bitmap : mBitmaps) {
+                if (bitmap == null || bitmap.isRecycled()) {
+                    continue;
+                }
+                canvas.drawBitmap(bitmap, 0f, 0f, mPaint);
+            }
+        }
+    }
+
+    private static final class ShaderRectView extends View {
+        private final Paint mPaint = new Paint();
+
+        ShaderRectView(Context context, Bitmap bitmap) {
+            super(context);
+            mPaint.setShader(new BitmapShader(
+                    bitmap, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+        }
+
+        void setPlainColor(int color) {
+            mPaint.setShader(null);
+            mPaint.setColor(color);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            canvas.drawRect(0f, 0f, getWidth(), getHeight(), mPaint);
+        }
+    }
+
+    private static final class RecyclerLikeView extends ViewGroup {
+        private final View mContent;
+        private final int mContentHeight;
+        private int mOffset;
+
+        RecyclerLikeView(Context context, View content, int contentHeight) {
+            super(context);
+            mContent = content;
+            mContentHeight = Math.max(1, contentHeight);
+            addView(content);
+        }
+
+        boolean scrollByOffset(int dy) {
+            int max = Math.max(0, mContentHeight - Math.max(0, getHeight()));
+            int next = Math.max(0, Math.min(max, mOffset + dy));
+            if (next == mOffset) {
+                return false;
+            }
+            mOffset = next;
+            mContent.layout(0, -mOffset, getWidth(), -mOffset + mContentHeight);
+            invalidate();
+            return true;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int width = MeasureSpec.getSize(widthMeasureSpec);
+            int height = MeasureSpec.getSize(heightMeasureSpec);
+            setMeasuredDimension(
+                    resolveSize(width, widthMeasureSpec),
+                    resolveSize(height, heightMeasureSpec));
+            mContent.measure(
+                    MeasureSpec.makeMeasureSpec(getMeasuredWidth(), MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(mContentHeight, MeasureSpec.EXACTLY));
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            mContent.layout(0, -mOffset, getWidth(), -mOffset + mContentHeight);
+        }
+
+        @Override
+        public boolean canScrollVertically(int direction) {
+            int max = Math.max(0, mContentHeight - Math.max(0, getHeight()));
+            if (direction > 0) {
+                return mOffset < max;
+            }
+            if (direction < 0) {
+                return mOffset > 0;
+            }
+            return false;
+        }
+
+        @Override
+        public int computeVerticalScrollOffset() {
+            return mOffset;
+        }
+
+        @Override
+        public int computeVerticalScrollRange() {
+            return mContentHeight;
+        }
+
+        @Override
+        public int computeVerticalScrollExtent() {
+            return Math.max(0, getHeight());
+        }
+    }
+
+    private static final class ComposeShaderRectView extends View {
+        private final Paint mPaint = new Paint();
+
+        ComposeShaderRectView(Context context, Bitmap first, Bitmap second) {
+            super(context);
+            mPaint.setShader(new ComposeShader(
+                    new BitmapShader(first, Shader.TileMode.REPEAT,
+                            Shader.TileMode.REPEAT),
+                    new BitmapShader(second, Shader.TileMode.REPEAT,
+                            Shader.TileMode.REPEAT),
+                    PorterDuff.Mode.SRC_OVER));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            canvas.drawRect(0f, 0f, getWidth(), getHeight(), mPaint);
+        }
+    }
+
+    private static final class NestedVisibilityVideo extends View {
+        int visibilityChanges;
+
+        NestedVisibilityVideo(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            visibilityChanges++;
+        }
+    }
+
+    private static final class ThrowingView extends View {
+        ThrowingView(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            throw new IllegalStateException("injected backdrop draw failure");
+        }
+    }
+
     // ==================== 夹具与工具 ====================
 
     private static final class Fixture {
@@ -4528,6 +6358,19 @@ public class Os3ContentLayoutTest {
     private static void layoutOnce(Fixture fixture) {
         layoutRoot(fixture.root);
         fixture.root.getViewTreeObserver().dispatchOnGlobalLayout();
+    }
+
+    private static boolean dispatchPreDraw(Fixture fixture) {
+        try {
+            ViewTreeObserver observer = fixture.root.getViewTreeObserver();
+            Method method = ViewTreeObserver.class
+                    .getDeclaredMethod("dispatchOnPreDraw");
+            method.setAccessible(true);
+            Object result = method.invoke(observer);
+            return !(result instanceof Boolean) || ((Boolean) result).booleanValue();
+        } catch (Throwable t) {
+            throw new AssertionError("dispatchOnPreDraw failed", t);
+        }
     }
 
     private static void dispatchScrollChanged(Fixture fixture) {

@@ -6,8 +6,11 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -21,12 +24,18 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.better.heybox.liquidglass.LiquidGlassLog
+import com.better.heybox.liquidglass.StackBlur
+import java.lang.reflect.Method
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -102,6 +111,49 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     private var mInDragRelease = false
     private var mAnimationsEnabled = true
 
+    private var mBackdropRoot: ViewGroup? = null
+    private var mBackdropSource: View? = null
+    private var mBackdropExcluded: View? = null
+    private val mBackdropTracked = ArrayList<View>(3)
+    private val mOffsetMethodCache = HashMap<Class<*>, Method>()
+    private val mOffsetMethodMiss = HashSet<Class<*>>()
+    private var mBackdropScrollHash = Int.MIN_VALUE
+    private var mBackdropEnabled = false
+    private var mBackdropDirty = false
+    private var mBackdropFrameValid = false
+    private var mBackdropBitmap: Bitmap? = null
+    private var mBackdropCanvas: Os3BackdropCanvas? = null
+    private val mBackdropPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val mBackdropTintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val mCapsulePath = Path()
+    private var mCapsulePathW = -1
+    private var mCapsulePathH = -1
+    private var mBackdropTintColor = 0
+    private var mBlurPixels: IntArray? = null
+    private var mBlurTemp: IntArray? = null
+    private var mBackdropListenerSource: View? = null
+    private var mBackdropListenerObserver: ViewTreeObserver? = null
+    private var mBackdropSourceRevoked = false
+    private var mBackdropObservedAlpha = 1f
+    private var mBackdropContentSignature = 0
+    private var mCaptureSourceAlpha = 1f
+    private var mBackdropCaptureCount = 0
+    private var mBackdropRequestCount = 0
+    private val mBackdropPreDrawListener = object : ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            onBackdropPreDraw()
+            return true
+        }
+    }
+    private var mCaptureLeft = 0
+    private var mCaptureTop = 0
+    private var mCaptureScaleX = 1f
+    private var mCaptureScaleY = 1f
+    private var mCaptureWidth = 0
+    private var mCaptureHeight = 0
+    private var mCaptureBaseLeft = 0f
+    private var mCaptureBaseTop = 0f
+
     var onTabSelectedListener: OnTabSelectedListener? = null
 
     /** 整栏牵引偏移变化时同步兄弟发布键视图。 */
@@ -111,6 +163,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         updateMetrics()
         background = mBackground
         outlineProvider = ViewOutlineProvider.BACKGROUND
+        setWillNotDraw(false)
         applyTheme()
     }
 
@@ -218,6 +271,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         mIndicatorBoundsReady = false
         mTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         resetMotion(false)
+        invalidateBackdropFrame()
     }
 
     private fun cancelIndicatorAnimator() {
@@ -255,6 +309,8 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         mBackground.setShape(GradientDrawable.RECTANGLE)
         mBackground.setCornerRadius(radius)
         mBackground.setColor(mColors.containerColor)
+        mBackdropTintColor = backdropTintColor(mColors.containerColor)
+        mBackdropTintPaint.color = mBackdropTintColor
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             outlineAmbientShadowColor = mColors.shadowColor
             outlineSpotShadowColor = mColors.shadowColor
@@ -406,6 +462,9 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         }
         if (!mIndicatorBoundsReady || changed) {
             snapIndicatorToIndex(mSelected)
+        }
+        if (changed) {
+            invalidateBackdropFrame()
         }
     }
 
@@ -965,6 +1024,710 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
         updateMotion(SystemClock.uptimeMillis())
     }
 
+    /** 仅由 OS3 安装器在安全穿底生效时绑定真实内容源。 */
+    internal fun configureBackdrop(
+        root: ViewGroup,
+        source: View,
+        excluded: View?,
+        tracked: List<View>?
+    ) {
+        mBackdropRoot = root
+        mBackdropSource = source
+        mBackdropExcluded = excluded
+        mBackdropTracked.clear()
+        if (tracked != null && tracked.isNotEmpty()) {
+            mBackdropTracked.addAll(tracked)
+        }
+        mBackdropScrollHash = Int.MIN_VALUE
+        mBackdropEnabled = true
+        mBackdropSourceRevoked = false
+        mBackdropObservedAlpha = source.alpha
+        mBackdropContentSignature = computeBackdropContentSignature()
+        ensureBackdropDrawListener(source)
+    }
+
+    /** 内容滚动/布局或页面变化：立即撤销旧帧，下次绘制按当前内容重取样。 */
+    internal fun invalidateBackdropFrame() {
+        if (!mBackdropEnabled || mBackdropRoot == null || mBackdropSource == null) {
+            mBackdropFrameValid = false
+            mBackdropDirty = false
+            mBackdropScrollHash = Int.MIN_VALUE
+            mBackdropSourceRevoked = false
+            return
+        }
+        mBackdropFrameValid = false
+        mBackdropDirty = true
+        mBackdropScrollHash = computeBackdropScrollHash()
+        mBackdropSourceRevoked = false
+        mBackdropObservedAlpha = mBackdropSource?.alpha ?: 1f
+        mBackdropContentSignature = computeBackdropContentSignature()
+        invalidate()
+    }
+
+    /** 仅当受跟踪的源内容/分页滚动位置或尺寸变化时消费并返回 true。 */
+    internal fun consumeBackdropScrollChange(): Boolean {
+        if (!mBackdropEnabled || mBackdropTracked.isEmpty()) {
+            return false
+        }
+        val scrollHash = computeBackdropScrollHash()
+        if (scrollHash == mBackdropScrollHash) {
+            return false
+        }
+        mBackdropScrollHash = scrollHash
+        return true
+    }
+
+    /** 安全穿底未生效/源失效：撤销模糊帧并安全退回实色底，保留位图以便复用。 */
+    internal fun clearBackdrop() {
+        val had = mBackdropEnabled || mBackdropFrameValid || mBackdropDirty
+        mBackdropEnabled = false
+        mBackdropDirty = false
+        mBackdropFrameValid = false
+        mBackdropSourceRevoked = false
+        detachBackdropDrawListener()
+        mBackdropRoot = null
+        mBackdropSource = null
+        mBackdropExcluded = null
+        mBackdropTracked.clear()
+        mBackdropScrollHash = Int.MIN_VALUE
+        mBackdropObservedAlpha = 1f
+        mBackdropContentSignature = 0
+        mBackdropCanvas?.clearHardwareCopies()
+        val bitmap = mBackdropBitmap
+        if (bitmap != null && !bitmap.isRecycled) {
+            bitmap.eraseColor(Color.TRANSPARENT)
+        }
+        if (had) {
+            invalidate()
+        }
+    }
+
+    /** 卸载/切换/销毁：撤销帧并释放取样位图、画布与路径缓存。 */
+    internal fun releaseBackdrop() {
+        clearBackdrop()
+        mBackdropCanvas = null
+        val bitmap = mBackdropBitmap
+        mBackdropBitmap = null
+        if (bitmap != null && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
+        mBlurPixels = null
+        mBlurTemp = null
+        mBackdropCaptureCount = 0
+        mBackdropRequestCount = 0
+        mCaptureSourceAlpha = 1f
+        mBackdropObservedAlpha = 1f
+        mBackdropContentSignature = 0
+        mBackdropSourceRevoked = false
+        mOffsetMethodCache.clear()
+        mOffsetMethodMiss.clear()
+        mCapsulePath.reset()
+        mCapsulePathW = -1
+        mCapsulePathH = -1
+        mCaptureLeft = 0
+        mCaptureTop = 0
+        mCaptureScaleX = 1f
+        mCaptureScaleY = 1f
+        mCaptureWidth = 0
+        mCaptureHeight = 0
+        mCaptureBaseLeft = 0f
+        mCaptureBaseTop = 0f
+    }
+
+    private fun ensureBackdropDrawListener(source: View) {
+        if (mBackdropListenerSource === source
+            && mBackdropListenerObserver?.isAlive == true
+        ) {
+            return
+        }
+        detachBackdropDrawListener()
+        if (!source.isAttachedToWindow) {
+            return
+        }
+        try {
+            val observer = source.viewTreeObserver
+            if (observer.isAlive) {
+                observer.addOnPreDrawListener(mBackdropPreDrawListener)
+                mBackdropListenerSource = source
+                mBackdropListenerObserver = observer
+            }
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("os3 backdrop pre-draw listener attach failed", t)
+        }
+    }
+
+    private fun detachBackdropDrawListener() {
+        val observer = mBackdropListenerObserver
+        mBackdropListenerSource = null
+        mBackdropListenerObserver = null
+        if (observer == null) {
+            return
+        }
+        try {
+            if (observer.isAlive) {
+                observer.removeOnPreDrawListener(mBackdropPreDrawListener)
+            }
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    private fun onBackdropPreDraw() {
+        if (!mBackdropEnabled) {
+            return
+        }
+        val source = mBackdropSource ?: return
+        val root = mBackdropRoot ?: return
+        if (!isBackdropSourceUsable(source, root)) {
+            revokeBackdropForInvalidSource()
+            return
+        }
+        if (mBackdropSourceRevoked) {
+            mBackdropSourceRevoked = false
+            markBackdropContentDirty()
+            return
+        }
+        if (mBackdropDirty) {
+            return
+        }
+        val alpha = source.alpha
+        val signature = computeBackdropContentSignature()
+        if (signature != mBackdropContentSignature
+            || abs(alpha - mBackdropObservedAlpha) > 0.001f
+            || source.isDirty()
+        ) {
+            mBackdropObservedAlpha = alpha
+            markBackdropContentDirty()
+        }
+    }
+
+    private fun revokeBackdropForInvalidSource() {
+        val changed = !mBackdropSourceRevoked || mBackdropFrameValid || mBackdropDirty
+        mBackdropSourceRevoked = true
+        mBackdropFrameValid = false
+        mBackdropDirty = false
+        if (changed) {
+            invalidate()
+        }
+    }
+
+    private fun markBackdropContentDirty() {
+        if (!mBackdropEnabled) {
+            return
+        }
+        mBackdropFrameValid = false
+        mBackdropDirty = true
+        mBackdropScrollHash = computeBackdropScrollHash()
+        mBackdropObservedAlpha = mBackdropSource?.alpha ?: 1f
+        mBackdropContentSignature = computeBackdropContentSignature()
+        mBackdropRequestCount += 1
+        // 仅在预绘制阶段同步标脏栏的显示列表，使源变化在当帧生效而不延迟一帧。
+        invalidate()
+    }
+
+    private fun isBackdropSourceUsable(view: View, root: ViewGroup): Boolean {
+        return view.visibility == View.VISIBLE
+                && view.alpha > 0f
+                && view.width > 0
+                && view.height > 0
+                && view.parent === root
+                && view.isAttachedToWindow
+                && root.isAttachedToWindow
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (!mBackdropEnabled) {
+            mBackdropFrameValid = false
+            return
+        }
+        val source = mBackdropSource
+        val root = mBackdropRoot
+        if (source == null || root == null
+            || !isBackdropSourceUsable(source, root)
+        ) {
+            mBackdropFrameValid = false
+            mBackdropDirty = false
+            mBackdropSourceRevoked = true
+            return
+        }
+        if (mBackdropSourceRevoked) {
+            mBackdropSourceRevoked = false
+            mBackdropFrameValid = false
+            mBackdropDirty = true
+            mBackdropScrollHash = computeBackdropScrollHash()
+            mBackdropObservedAlpha = source.alpha
+        }
+        val signature = computeBackdropContentSignature()
+        if (mBackdropFrameValid
+            && (signature != mBackdropContentSignature
+                || abs(source.alpha - mCaptureSourceAlpha) > 0.001f)
+        ) {
+            mBackdropFrameValid = false
+            mBackdropDirty = true
+            mBackdropScrollHash = computeBackdropScrollHash()
+            mBackdropContentSignature = signature
+        }
+        if (mBackdropTracked.isNotEmpty()) {
+            val scrollHash = computeBackdropScrollHash()
+            if (scrollHash != mBackdropScrollHash) {
+                mBackdropScrollHash = scrollHash
+                mBackdropFrameValid = false
+                mBackdropDirty = true
+            }
+        }
+        if (mBackdropDirty) {
+            mBackdropDirty = false
+            mBackdropFrameValid = false
+            val captured = try {
+                captureBackdrop()
+            } catch (t: Throwable) {
+                LiquidGlassLog.logErr("os3 backdrop capture failed", t)
+                false
+            }
+            if (!captured) {
+                mBackdropFrameValid = false
+                val failed = mBackdropBitmap
+                if (failed != null && !failed.isRecycled) {
+                    failed.eraseColor(Color.TRANSPARENT)
+                }
+            }
+        }
+        if (mBackdropFrameValid) {
+            drawBackdrop(canvas)
+        }
+    }
+
+    private fun captureBackdrop(): Boolean {
+        val root = mBackdropRoot ?: return false
+        val source = mBackdropSource ?: return false
+        if (!mBackdropEnabled || source === root) {
+            return false
+        }
+        if (source.parent !== root || isAncestorOf(source, this)) {
+            return false
+        }
+        val density = resources.displayMetrics.density
+        if (!Os3BackdropGeometry.blurAllowed(translationX, translationY, density)) {
+            return false
+        }
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0 || root.width <= 0 || root.height <= 0) {
+            return false
+        }
+        if (!isBackdropSourceUsable(source, root)) {
+            return false
+        }
+        val sourceAlpha = source.alpha
+        val sourceOrigin = offsetInRoot(source, root) ?: return false
+        val barOrigin = offsetInRoot(this, root) ?: return false
+        val baseLeft = barOrigin[0] - translationX
+        val baseTop = barOrigin[1] - translationY
+        val rect = Os3BackdropGeometry.captureRect(
+            baseLeft, baseTop, w, h, density)
+        val left = rect[0]
+        val top = rect[1]
+        val right = rect[2]
+        val bottom = rect[3]
+        val rootWidth = right - left
+        val rootHeight = bottom - top
+        if (rootWidth <= 0 || rootHeight <= 0) {
+            return false
+        }
+        val bw = Os3BackdropGeometry.sampleWidth(rootWidth)
+        val bh = Os3BackdropGeometry.sampleHeight(rootHeight)
+        val scaleX = bw.toFloat() / rootWidth.toFloat()
+        val scaleY = bh.toFloat() / rootHeight.toFloat()
+        if (scaleX <= 0f || scaleY <= 0f) {
+            return false
+        }
+        val bitmap = ensureBackdropBitmap(bw, bh) ?: return false
+        val bitmapCanvas = mBackdropCanvas ?: return false
+        bitmap.eraseColor(Color.TRANSPARENT)
+        val save = bitmapCanvas.save()
+        var layerSave = -1
+        val excluded = mBackdropExcluded
+        val excludedRect = if (excluded != null && excluded !== source
+            && excluded.visibility == View.VISIBLE
+            && excluded.alpha > 0f
+            && excluded.width > 0 && excluded.height > 0
+            && isDescendantOf(excluded, source)
+        ) {
+            boundsInSource(excluded, source)
+        } else {
+            null
+        }
+        try {
+            bitmapCanvas.clipRect(0, 0, bw, bh)
+            if (sourceAlpha < 0.999f) {
+                val alphaInt = (sourceAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
+                layerSave = bitmapCanvas.saveLayerAlpha(
+                    0f, 0f, bw.toFloat(), bh.toFloat(), alphaInt)
+            }
+            bitmapCanvas.scale(scaleX, scaleY)
+            bitmapCanvas.translate(
+                sourceOrigin[0] - left, sourceOrigin[1] - top)
+            if (excludedRect != null) {
+                bitmapCanvas.clipOutRect(
+                    excludedRect[0],
+                    excludedRect[1],
+                    excludedRect[2],
+                    excludedRect[3]
+                )
+            }
+            bitmapCanvas.beginFrame()
+            source.draw(bitmapCanvas)
+        } finally {
+            if (layerSave >= 0) {
+                bitmapCanvas.restoreToCount(layerSave)
+            }
+            bitmapCanvas.restoreToCount(save)
+        }
+        val radius = min(
+            Os3BackdropGeometry.blurRadiusPx(density),
+            max(1, min(bw, bh) / 2)
+        )
+        val pixelCount = bw * bh
+        var pixels = mBlurPixels
+        if (pixels == null || pixels.size < pixelCount) {
+            pixels = IntArray(pixelCount)
+            mBlurPixels = pixels
+        }
+        var temp = mBlurTemp
+        if (temp == null || temp.size < pixelCount) {
+            temp = IntArray(pixelCount)
+            mBlurTemp = temp
+        }
+        if (excludedRect != null) {
+            val bx0 = floor(
+                (excludedRect[0] + sourceOrigin[0] - left) * scaleX
+            ).toInt().coerceIn(0, bw)
+            val by0 = floor(
+                (excludedRect[1] + sourceOrigin[1] - top) * scaleY
+            ).toInt().coerceIn(0, bh)
+            val bx1 = ceil(
+                (excludedRect[2] + sourceOrigin[0] - left) * scaleX
+            ).toInt().coerceIn(bx0, bw)
+            val by1 = ceil(
+                (excludedRect[3] + sourceOrigin[1] - top) * scaleY
+            ).toInt().coerceIn(by0, bh)
+            fillExcludedRegion(bitmap, bw, bh, bx0, by0, bx1, by1, pixels)
+        }
+        StackBlur.blur(bitmap, radius, pixels, temp)
+        mCaptureLeft = left
+        mCaptureTop = top
+        mCaptureScaleX = scaleX
+        mCaptureScaleY = scaleY
+        mCaptureWidth = w
+        mCaptureHeight = h
+        mCaptureBaseLeft = baseLeft
+        mCaptureBaseTop = baseTop
+        mCaptureSourceAlpha = sourceAlpha
+        mBackdropObservedAlpha = sourceAlpha
+        mBackdropSourceRevoked = false
+        mBackdropScrollHash = computeBackdropScrollHash()
+        mBackdropContentSignature = computeBackdropContentSignature()
+        mBackdropCaptureCount += 1
+        mBackdropFrameValid = true
+        return true
+    }
+
+    /**
+     * 视频等排除区域裁切后，用紧邻区域的页面像素做边缘延展替代，避免在胶囊内留下
+     * 透明孔洞而把下方真实页面内容整块挖掉；无可用邻域时保留透明并回退底色。
+     */
+    private fun fillExcludedRegion(
+        bitmap: Bitmap,
+        width: Int,
+        height: Int,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        pixels: IntArray
+    ) {
+        if (left >= right || top >= bottom) {
+            return
+        }
+        val hasLeft = left > 0
+        val hasRight = right < width
+        val hasTop = top > 0
+        val hasBottom = bottom < height
+        if (!hasLeft && !hasRight && !hasTop && !hasBottom) {
+            return
+        }
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val leftColumn = left - 1
+        val rightColumn = right
+        val topRow = (top - 1) * width
+        val bottomRow = bottom * width
+        for (y in top until bottom) {
+            val row = y * width
+            for (x in left until right) {
+                pixels[row + x] = when {
+                    hasLeft -> pixels[row + leftColumn]
+                    hasRight -> pixels[row + rightColumn]
+                    hasTop -> pixels[topRow + x]
+                    else -> pixels[bottomRow + x]
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+    }
+
+    private fun computeBackdropContentSignature(): Int {
+        val source = mBackdropSource ?: return 0
+        var hash = 17
+        hash = hash * 31 + computeBackdropScrollHash()
+        hash = hash * 31 + source.width
+        hash = hash * 31 + source.height
+        hash = hash * 31 + source.left
+        hash = hash * 31 + source.top
+        hash = hash * 31 + java.lang.Float.floatToIntBits(source.translationX)
+        hash = hash * 31 + java.lang.Float.floatToIntBits(source.translationY)
+        hash = hash * 31 + java.lang.Float.floatToIntBits(source.alpha)
+        val excluded = mBackdropExcluded
+        if (excluded != null && excluded !== source
+            && isDescendantOf(excluded, source)
+        ) {
+            var node: View? = excluded
+            while (node != null && node !== source) {
+                hash = hash * 31 + node.left
+                hash = hash * 31 + node.top
+                hash = hash * 31 + node.width
+                hash = hash * 31 + node.height
+                hash = hash * 31
+                        + java.lang.Float.floatToIntBits(node.translationX)
+                hash = hash * 31
+                        + java.lang.Float.floatToIntBits(node.translationY)
+                hash = hash * 31 + java.lang.Float.floatToIntBits(node.scaleX)
+                hash = hash * 31 + java.lang.Float.floatToIntBits(node.scaleY)
+                hash = hash * 31 + java.lang.Float.floatToIntBits(node.rotation)
+                hash = hash * 31 + java.lang.Float.floatToIntBits(node.pivotX)
+                hash = hash * 31 + java.lang.Float.floatToIntBits(node.pivotY)
+                hash = hash * 31 + node.visibility
+                hash = hash * 31 + java.lang.Float.floatToIntBits(node.alpha)
+                node = node.parent as? View
+            }
+        }
+        return hash
+    }
+
+    private fun computeBackdropScrollHash(): Int {
+        var hash = 17
+        for (i in 0 until mBackdropTracked.size) {
+            val view = mBackdropTracked[i]
+            hash = hash * 31 + view.scrollX
+            hash = hash * 31 + view.scrollY
+            hash = hash * 31 + verticalScrollOffset(view)
+            hash = hash * 31 + view.width
+            hash = hash * 31 + view.height
+        }
+        return hash
+    }
+
+    /**
+     * RecyclerView 等内容不依赖 View.scrollY，而是通过公开的
+     * computeVerticalScrollOffset() 暴露滚动偏移；缓存方法查找避免每帧反射。
+     */
+    private fun verticalScrollOffset(view: View): Int {
+        val type = view.javaClass
+        if (mOffsetMethodMiss.contains(type)) {
+            return 0
+        }
+        val cached = mOffsetMethodCache[type]
+        val method = if (cached != null) {
+            cached
+        } else {
+            val found = try {
+                val candidate = type.getMethod("computeVerticalScrollOffset")
+                if (candidate.parameterTypes.isEmpty()) {
+                    candidate.isAccessible = true
+                    candidate
+                } else {
+                    null
+                }
+            } catch (t: Throwable) {
+                null
+            }
+            if (found == null) {
+                mOffsetMethodMiss.add(type)
+                return 0
+            }
+            mOffsetMethodCache[type] = found
+            found
+        }
+        return try {
+            (method.invoke(view) as? Int) ?: 0
+        } catch (t: Throwable) {
+            mOffsetMethodCache.remove(type)
+            mOffsetMethodMiss.add(type)
+            0
+        }
+    }
+
+    private fun ensureBackdropBitmap(w: Int, h: Int): Bitmap? {
+        val current = mBackdropBitmap
+        if (current != null && !current.isRecycled
+            && current.width == w && current.height == h
+        ) {
+            if (mBackdropCanvas == null) {
+                mBackdropCanvas = Os3BackdropCanvas(current)
+            }
+            return current
+        }
+        val next = try {
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        } catch (t: Throwable) {
+            LiquidGlassLog.logErr("os3 backdrop bitmap create failed", t)
+            return null
+        }
+        mBackdropBitmap = next
+        mBackdropCanvas = Os3BackdropCanvas(next)
+        if (current != null && !current.isRecycled) {
+            current.recycle()
+        }
+        return next
+    }
+
+    private fun drawBackdrop(canvas: Canvas) {
+        val bitmap = mBackdropBitmap
+        if (bitmap == null || bitmap.isRecycled
+            || width != mCaptureWidth || height != mCaptureHeight
+        ) {
+            mBackdropFrameValid = false
+            return
+        }
+        val density = resources.displayMetrics.density
+        if (!Os3BackdropGeometry.blurAllowed(translationX, translationY, density)) {
+            mBackdropFrameValid = false
+            return
+        }
+        val save = canvas.save()
+        val path = capsulePath()
+        canvas.clipPath(path)
+        canvas.translate(
+            Os3BackdropGeometry.drawTranslateX(
+                mCaptureLeft, mCaptureBaseLeft, translationX),
+            Os3BackdropGeometry.drawTranslateY(
+                mCaptureTop, mCaptureBaseTop, translationY)
+        )
+        canvas.scale(1f / mCaptureScaleX, 1f / mCaptureScaleY)
+        canvas.drawBitmap(bitmap, 0f, 0f, mBackdropPaint)
+        canvas.restoreToCount(save)
+        mBackdropTintPaint.color = mBackdropTintColor
+        canvas.drawPath(path, mBackdropTintPaint)
+    }
+
+    private fun capsulePath(): Path {
+        if (mCapsulePathW != width || mCapsulePathH != height) {
+            mCapsulePath.reset()
+            val r = min(width, height) / 2f
+            mCapsulePath.addRoundRect(
+                0f, 0f, width.toFloat(), height.toFloat(),
+                r, r, Path.Direction.CW)
+            mCapsulePathW = width
+            mCapsulePathH = height
+        }
+        return mCapsulePath
+    }
+
+    /**
+     * 沿完整祖先链把 view 的本地边界换算到 source 的本地坐标系（与 source.draw 软件
+     * 绘制 Canvas 坐标一致），逐级应用每层祖先的 pivot/scale/rotation/translation
+     * 与左右上偏移及父滚动。
+     */
+    private fun boundsInSource(view: View, source: View): FloatArray? {
+        val w = view.width.toFloat()
+        val h = view.height.toFloat()
+        if (w <= 0f || h <= 0f) {
+            return null
+        }
+        val xs = floatArrayOf(0f, w, 0f, w)
+        val ys = floatArrayOf(0f, 0f, h, h)
+        var node: View = view
+        while (true) {
+            val parent = node.parent as? View ?: return null
+            val px = node.pivotX
+            val py = node.pivotY
+            val sx = node.scaleX
+            val sy = node.scaleY
+            val rotation = node.rotation
+            val rad = Math.toRadians(rotation.toDouble())
+            val cosR = Math.cos(rad).toFloat()
+            val sinR = Math.sin(rad).toFloat()
+            val offsetX = node.left + node.translationX - parent.scrollX
+            val offsetY = node.top + node.translationY - parent.scrollY
+            for (i in 0..3) {
+                val dx = (xs[i] - px) * sx
+                val dy = (ys[i] - py) * sy
+                val rx = if (rotation != 0f) dx * cosR - dy * sinR else dx
+                val ry = if (rotation != 0f) dx * sinR + dy * cosR else dy
+                xs[i] = px + rx + offsetX
+                ys[i] = py + ry + offsetY
+            }
+            if (parent === source) {
+                break
+            }
+            node = parent
+        }
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (i in 0..3) {
+            if (xs[i] < minX) minX = xs[i]
+            if (xs[i] > maxX) maxX = xs[i]
+            if (ys[i] < minY) minY = ys[i]
+            if (ys[i] > maxY) maxY = ys[i]
+        }
+        return floatArrayOf(minX, minY, maxX, maxY)
+    }
+
+    private fun backdropTintColor(container: Int): Int {
+        val alpha = ((container ushr 24) * Os3BackdropGeometry.TINT_ALPHA)
+            .roundToInt().coerceIn(0, 255)
+        return (container and 0x00FFFFFF) or (alpha shl 24)
+    }
+
+    private fun offsetInRoot(view: View, root: ViewGroup): FloatArray? {
+        var x = 0f
+        var y = 0f
+        var cursor: View? = view
+        while (true) {
+            val node = cursor ?: return null
+            if (node === root) {
+                return floatArrayOf(x, y)
+            }
+            val parent = node.parent
+            if (parent !is View) {
+                return null
+            }
+            x += node.left + node.translationX - parent.scrollX
+            y += node.top + node.translationY - parent.scrollY
+            if (parent === root) {
+                return floatArrayOf(x, y)
+            }
+            cursor = parent
+        }
+    }
+
+    private fun isAncestorOf(ancestor: View, view: View): Boolean {
+        var cursor: View? = view
+        while (cursor != null) {
+            val node = cursor
+            if (node === ancestor) {
+                return true
+            }
+            val parent = node.parent
+            cursor = if (parent is View) parent else null
+        }
+        return false
+    }
+
+    private fun isDescendantOf(view: View, ancestor: View): Boolean =
+        view !== ancestor && isAncestorOf(ancestor, view)
+
     override fun dispatchDraw(canvas: Canvas) {
         if (mHolders.isNotEmpty() && mIndicatorBoundsReady) {
             mIndicatorPaint.color = mColors.indicatorColor
@@ -985,6 +1748,7 @@ internal class Os3FloatingBar(context: Context) : ViewGroup(context) {
     }
 
     override fun onDetachedFromWindow() {
+        releaseBackdrop()
         cancelInteraction()
         mTouchSequenceActive = false
         mInDragRelease = false

@@ -13,10 +13,24 @@ internal object StackBlur {
         if (w <= 0 || h <= 0 || radius < 1) {
             return
         }
-        val pixels = IntArray(w * h)
+        val size = w * h
+        blur(bmp, radius, IntArray(size), IntArray(size))
+    }
+
+    @JvmStatic
+    fun blur(bmp: Bitmap, radius: Int, pixels: IntArray, temp: IntArray) {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0 || radius < 1) {
+            return
+        }
+        val size = w * h
+        if (pixels.size < size || temp.size < size) {
+            blur(bmp, radius)
+            return
+        }
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        val temp = IntArray(w * h)
         val wm = w - 1
         val hm = h - 1
         val div = radius + radius + 1

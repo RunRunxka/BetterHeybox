@@ -461,6 +461,7 @@ object LiquidGlassInstaller {
 
         var host: ViewGroup? = null
         var restoreFailed = false
+        var videoFull: View? = null
     }
 
     private class RestoreTarget(
@@ -1111,6 +1112,7 @@ object LiquidGlassInstaller {
             null
         }
         snap.content = contentSnap
+        snap.videoFull = videoFull
         sSnapshot = snap
 
         try {
@@ -1461,6 +1463,7 @@ object LiquidGlassInstaller {
             host.addView(tabBar, host.getChildCount(), tabBarLp)
             if (tabBar is Os3FloatingBar) {
                 installOs3InsetsSync(host)
+                installOs3BackdropAttachSync(host, tabBar)
             }
 
             when (tabBar) {
@@ -3024,6 +3027,14 @@ object LiquidGlassInstaller {
      * 规则仅在值实际变化时写入；padding 按模块/宿主归属与相对基线更新。
      */
     private fun applyOs3ContentInset(host: ViewGroup, contentSnap: ContentSnapshot): Boolean {
+        try {
+            return applyOs3ContentInsetInternal(host, contentSnap)
+        } finally {
+            os3SyncBackdrop(host)
+        }
+    }
+
+    private fun applyOs3ContentInsetInternal(host: ViewGroup, contentSnap: ContentSnapshot): Boolean {
         if (!sTabBarActive || sTabBarRef.get() !is Os3FloatingBar) {
             return false
         }
@@ -3034,6 +3045,11 @@ object LiquidGlassInstaller {
         val content = contentSnap.view as? ViewGroup ?: return false
         if (content.getParent() !== snap.root) {
             return false
+        }
+        if (content.getVisibility() != View.VISIBLE || content.getAlpha() <= 0f) {
+            // 内容暂时不可见/透明时保留既有穿底状态，由胶囊取样侧当帧撤帧，
+            // 待恢复可见或 alpha 后无需新布局即可继续取样。
+            return os3ContentAboveRule(contentSnap) == 0
         }
         val candidates = findOs3MainVerticalViewports(content)
         for (v in candidates) {
@@ -3137,6 +3153,46 @@ object LiquidGlassInstaller {
         }
         setContentAboveRule(contentSnap, 0)
         return true
+    }
+
+    /**
+     * 仅在 OS3 安全穿底生效（内容 ABOVE=0、源可见且有尺寸）时启用胶囊内真实取样；
+     * 其余情况立即撤销模糊帧并退回实色 container，避免保留陈旧帧。
+     */
+    private fun os3SyncBackdrop(host: ViewGroup) {
+        val bar = sTabBarRef.get() as? Os3FloatingBar ?: return
+        try {
+            val snap = sSnapshot
+            val contentSnap = snap?.content
+            val root = snap?.root
+            val content = contentSnap?.view
+            if (!sTabBarActive || snap == null || snap.host !== host
+                || root == null || contentSnap == null || content == null
+                || !bar.isAttachedToWindow || !host.isAttachedToWindow
+                || bar.parent !== host
+                || content.parent !== root
+                || os3ContentAboveRule(contentSnap) != 0
+            ) {
+                bar.clearBackdrop()
+                return
+            }
+            val tracked = os3ActiveInsetTargets(contentSnap)
+            val pager = sOs3HorizontalPagerRef?.get()
+            if (pager != null && !tracked.contains(pager)) {
+                tracked.add(pager)
+            }
+            if (!tracked.contains(content)) {
+                tracked.add(content)
+            }
+            bar.configureBackdrop(root, content, snap.videoFull, tracked)
+            bar.invalidateBackdropFrame()
+        } catch (t: Throwable) {
+            try {
+                bar.clearBackdrop()
+            } catch (ignored: Throwable) {
+            }
+            LiquidGlassLog.logErr("os3 backdrop sync failed", t)
+        }
     }
 
     private fun setContentAboveRule(contentSnap: ContentSnapshot, above: Int): Boolean {
@@ -3506,7 +3562,7 @@ object LiquidGlassInstaller {
         return false
     }
 
-    private fun os3ActiveInsetTargets(contentSnap: ContentSnapshot): List<View> {
+    private fun os3ActiveInsetTargets(contentSnap: ContentSnapshot): ArrayList<View> {
         val active = ArrayList<View>()
         for ((view, state) in contentSnap.insetStates) {
             if (state.ownsPadding || state.clipApplied) {
@@ -4512,6 +4568,10 @@ object LiquidGlassInstaller {
             try {
                 if (sHostRef === host) {
                     os3HandleScrollChanged(host)
+                    val bar = sTabBarRef.get() as? Os3FloatingBar
+                    if (bar != null && bar.consumeBackdropScrollChange()) {
+                        os3SyncBackdrop(host)
+                    }
                 }
             } catch (ignored: Throwable) {
             }
@@ -4523,8 +4583,33 @@ object LiquidGlassInstaller {
         root.getViewTreeObserver().addOnScrollChangedListener(scrollListener)
     }
 
+    private fun installOs3BackdropAttachSync(host: ViewGroup, bar: Os3FloatingBar) {
+        val hostRef = WeakReference(host)
+        bar.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                val target = hostRef.get() ?: return
+                if (v !== bar || !v.isAttachedToWindow || sHostRef !== target
+                    || sTabBarRef?.get() !== v || sSnapshot?.host !== target
+                    || !sTabBarActive
+                ) {
+                    return
+                }
+                try {
+                    os3SyncBackdrop(target)
+                } catch (t: Throwable) {
+                    LiquidGlassLog.logErr("os3 backdrop reattach sync failed", t)
+                }
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                (v as? Os3FloatingBar)?.releaseBackdrop()
+            }
+        })
+    }
+
     private fun removeOs3InsetsSync() {
         os3ClearStableHold()
+        (sTabBarRef.get() as? Os3FloatingBar)?.releaseBackdrop()
         val root = sOs3InsetRoot?.get()
         val listener = sOs3InsetListener
         val scrollListener = sOs3ScrollListener
