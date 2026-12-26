@@ -3776,7 +3776,9 @@ public class Os3ContentLayoutTest {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         layoutRoot(root);
         assertEquals(width, dataViewport.getWidth());
-        assertEquals(height, dataViewport.getHeight());
+        assertTrue("安装前视口应贴合初始 content 高度并已测量",
+                dataViewport.getHeight() > 0
+                        && dataViewport.getHeight() == content.getHeight());
 
         installAndLayout(fixture);
         reflow(fixture);
@@ -3787,6 +3789,7 @@ public class Os3ContentLayoutTest {
         assertEquals(0, aboveRule(content));
         assertEquals(inset, dataViewport.getPaddingBottom());
         assertFalse(dataViewport.getClipToPadding());
+        assertEquals("OS3 解锁后视口应占满 root 高度", height, dataViewport.getHeight());
 
         // 模拟底部滚动/回弹时旧主视口被裁剪：pager 已对齐、旧目标仍可见但 visibleH<viewH。
         dataViewport.setTranslationY(200f);
