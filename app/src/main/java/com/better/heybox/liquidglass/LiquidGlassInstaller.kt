@@ -3036,6 +3036,9 @@ object LiquidGlassInstaller {
             return false
         }
         val candidates = findOs3MainVerticalViewports(content)
+        for (v in candidates) {
+            os3TrackHorizontalPager(v, content)
+        }
         val capsuleRect = os3CapsuleRectInContent(host, content)
         val stableBottom = os3StableContentBottom(content)
         val density = host.getResources().getDisplayMetrics().density
@@ -3174,7 +3177,9 @@ object LiquidGlassInstaller {
         }
         val visibleWidth = rect[2] - rect[0]
         val visibleHeight = rect[3] - rect[1]
-        if (visibleWidth + 1f < width) {
+        val horizontalPageClipped = visibleWidth + 1f < width
+                && os3IsHorizontallyClippedPage(view, content)
+        if (visibleWidth + 1f < width && !horizontalPageClipped) {
             return false
         }
         if (visibleHeight + 1f < height
@@ -3184,11 +3189,119 @@ object LiquidGlassInstaller {
         }
         // 稳定区域取 content 父容器（root）的可用区域，不随 ABOVE 导致的 content 高度变化。
         val stableArea = os3StableContentArea(content)
-        val visibleArea = visibleWidth * visibleHeight
+        val effectiveVisibleWidth =
+                if (horizontalPageClipped) width.toFloat() else visibleWidth
+        val visibleArea = effectiveVisibleWidth * visibleHeight
         if (stableArea > 0f && visibleArea * 4f < stableArea) {
             return false
         }
         return isOs3StretchableViewport(view)
+    }
+
+    /**
+     * 仅对与主视口/内容同宽的水平分页页面放宽横向裁剪判定：
+     * 候选页面自身与横向裁剪祖先都必须具有内容级完整宽度，且祖先可横向滚动
+     * 或已有水平滚动偏移；窄横向容器里的窄卡片、离屏页仍走原有拒绝逻辑。
+     */
+    private fun os3IsHorizontallyClippedPage(view: View, content: ViewGroup): Boolean =
+        os3FindHorizontalPagingContainer(view, content, true) != null
+
+    private fun os3FindHorizontalPagingContainer(
+        view: View,
+        content: ViewGroup,
+        requireHorizontalClip: Boolean
+    ): ViewGroup? {
+        val contentWidth = content.getWidth() - content.getPaddingLeft() - content.getPaddingRight()
+        if (contentWidth <= 0 || view.getWidth() + 1 < contentWidth) {
+            return null
+        }
+        var child: View = view
+        var parent: ViewGroup? = child.getParent() as? ViewGroup
+        while (parent != null && parent !== content) {
+            val currentParent = parent
+            val parentWidth = currentParent.getWidth() - currentParent.getPaddingLeft() - currentParent.getPaddingRight()
+            if (parentWidth + 1 >= contentWidth
+                && child.getWidth() + 1 >= contentWidth
+            ) {
+                val scrollX = currentParent.getScrollX()
+                val canScrollHorizontally = try {
+                    currentParent.canScrollHorizontally(1)
+                            || currentParent.canScrollHorizontally(-1)
+                } catch (ignored: Throwable) {
+                    false
+                }
+                if (canScrollHorizontally || scrollX != 0) {
+                    if (!requireHorizontalClip) {
+                        return currentParent
+                    }
+                    val childLeft = child.getLeft().toFloat() + child.getTranslationX() - scrollX
+                    val childRight = child.getRight().toFloat() + child.getTranslationX() - scrollX
+                    if (childLeft < -1f
+                        || childRight > currentParent.getWidth() + 1f
+                    ) {
+                        return currentParent
+                    }
+                }
+            }
+            child = currentParent
+            parent = currentParent.getParent() as? ViewGroup
+        }
+        return null
+    }
+
+    private fun os3TrackHorizontalPager(view: View, content: ViewGroup) {
+        try {
+            val pager = os3FindHorizontalPagingContainer(view, content, false)
+                    ?: return
+            sOs3HorizontalPagerRef = WeakReference(pager)
+            sOs3HorizontalPagerScrollX = pager.getScrollX()
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    private fun os3HandleScrollChanged(host: ViewGroup) {
+        val pager = sOs3HorizontalPagerRef?.get() ?: return
+        val scrollX = try {
+            pager.getScrollX()
+        } catch (ignored: Throwable) {
+            return
+        }
+        if (scrollX == sOs3HorizontalPagerScrollX) {
+            return
+        }
+        sOs3HorizontalPagerScrollX = scrollX
+        os3ScheduleHorizontalReapply(host)
+    }
+
+    private fun os3ScheduleHorizontalReapply(host: ViewGroup) {
+        if (sOs3ScrollReapply != null) {
+            return
+        }
+        val runnable = object : Runnable {
+            override fun run() {
+                if (sOs3ScrollReapply !== this) {
+                    return
+                }
+                sOs3ScrollReapply = null
+                sOs3ScrollReapplyHost = null
+                if (sHostRef !== host || sSnapshot?.host !== host) {
+                    return
+                }
+                try {
+                    applyOs3HostPadding(host)
+                } catch (t: Throwable) {
+                    LiquidGlassLog.logErr("os3 horizontal reapply failed", t)
+                }
+            }
+        }
+        sOs3ScrollReapply = runnable
+        sOs3ScrollReapplyHost = WeakReference(host)
+        try {
+            host.post(runnable)
+        } catch (ignored: Throwable) {
+            sOs3ScrollReapply = null
+            sOs3ScrollReapplyHost = null
+        }
     }
 
     private fun os3StableContentArea(content: ViewGroup): Float {
@@ -4013,23 +4126,52 @@ object LiquidGlassInstaller {
                 }
             }
         }
+        val scrollListener = ViewTreeObserver.OnScrollChangedListener {
+            try {
+                if (sHostRef === host) {
+                    os3HandleScrollChanged(host)
+                }
+            } catch (ignored: Throwable) {
+            }
+        }
         sOs3InsetRoot = WeakReference(root)
         sOs3InsetListener = listener
+        sOs3ScrollListener = scrollListener
         root.getViewTreeObserver().addOnGlobalLayoutListener(listener)
+        root.getViewTreeObserver().addOnScrollChangedListener(scrollListener)
     }
 
     private fun removeOs3InsetsSync() {
         val root = sOs3InsetRoot?.get()
         val listener = sOs3InsetListener
+        val scrollListener = sOs3ScrollListener
         sOs3InsetRoot = null
         sOs3InsetListener = null
-        if (root == null || listener == null) {
+        sOs3ScrollListener = null
+        val pending = sOs3ScrollReapply
+        val pendingHost = sOs3ScrollReapplyHost?.get()
+        sOs3ScrollReapply = null
+        sOs3ScrollReapplyHost = null
+        sOs3HorizontalPagerRef = null
+        sOs3HorizontalPagerScrollX = Int.MIN_VALUE
+        if (pending != null && pendingHost != null) {
+            try {
+                pendingHost.removeCallbacks(pending)
+            } catch (ignored: Throwable) {
+            }
+        }
+        if (root == null) {
             return
         }
         try {
             val vto = root.getViewTreeObserver()
             if (vto.isAlive) {
-                vto.removeOnGlobalLayoutListener(listener)
+                if (listener != null) {
+                    vto.removeOnGlobalLayoutListener(listener)
+                }
+                if (scrollListener != null) {
+                    vto.removeOnScrollChangedListener(scrollListener)
+                }
             }
         } catch (ignored: Throwable) {
         }
@@ -5351,6 +5493,11 @@ object LiquidGlassInstaller {
 
     private var sOs3InsetRoot: WeakReference<View>? = null
     private var sOs3InsetListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var sOs3ScrollListener: ViewTreeObserver.OnScrollChangedListener? = null
+    private var sOs3ScrollReapply: Runnable? = null
+    private var sOs3ScrollReapplyHost: WeakReference<ViewGroup>? = null
+    private var sOs3HorizontalPagerRef: WeakReference<View>? = null
+    private var sOs3HorizontalPagerScrollX: Int = Int.MIN_VALUE
     private val EMPTY_MID_REF: WeakReference<View> =
         WeakReference<View>(null)
 
