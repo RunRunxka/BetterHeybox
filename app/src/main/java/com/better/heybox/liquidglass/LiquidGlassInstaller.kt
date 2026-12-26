@@ -3366,14 +3366,13 @@ object LiquidGlassInstaller {
     }
 
     private fun os3ViewSubtreeHasUnmeasuredScroll(root: View): Boolean {
-        if (root.getVisibility() != View.VISIBLE || root.getAlpha() <= 0f) {
-            return false
-        }
         if (root.getWidth() <= 0 && root.getHeight() <= 0
             && os3IsPotentialVerticalScrollContainer(root)
         ) {
             return true
         }
+        // 遍历不因隐藏/alpha<=0 的加载容器剪枝，但只把自身仍为 0x0 的潜在纵向
+        // 滚动容器判为未就绪；已测量隐藏/离屏或横向容器不触发保持，静态页仍立即释放。
         if (root is ViewGroup) {
             for (i in 0 until root.getChildCount()) {
                 val child = root.getChildAt(i) ?: continue
