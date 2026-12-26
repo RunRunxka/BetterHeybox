@@ -3279,17 +3279,65 @@ object LiquidGlassInstaller {
     }
 
     private fun os3HandleScrollChanged(host: ViewGroup) {
-        val pager = sOs3HorizontalPagerRef?.get() ?: return
+        val pager = sOs3HorizontalPagerRef?.get()
+        var pagerChanged = false
+        if (pager != null) {
+            val scrollX = try {
+                pager.getScrollX()
+            } catch (ignored: Throwable) {
+                null
+            }
+            if (scrollX != null && scrollX != sOs3HorizontalPagerScrollX) {
+                sOs3HorizontalPagerScrollX = scrollX
+                pagerChanged = true
+            }
+        }
+        if (pagerChanged || (pager != null && os3NeedsVerticalScrollReapply(host, pager))) {
+            os3ScheduleHorizontalReapply(host)
+        }
+    }
+
+    private fun os3TrackedPagerAligned(pager: View): Boolean {
+        if (pager !is ViewGroup) {
+            return false
+        }
+        val pagerWidth = pager.getWidth() - pager.getPaddingLeft() - pager.getPaddingRight()
+        if (pagerWidth <= 0) {
+            return false
+        }
         val scrollX = try {
             pager.getScrollX()
         } catch (ignored: Throwable) {
-            return
+            return false
         }
-        if (scrollX == sOs3HorizontalPagerScrollX) {
-            return
+        for (i in 0 until pager.getChildCount()) {
+            val child = pager.getChildAt(i) ?: continue
+            if (child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0f) {
+                continue
+            }
+            val origin = child.getLeft().toFloat() + child.getTranslationX() -
+                    pager.getPaddingLeft()
+            if (Math.abs(origin - scrollX) <= 1f) {
+                return true
+            }
         }
-        sOs3HorizontalPagerScrollX = scrollX
-        os3ScheduleHorizontalReapply(host)
+        return false
+    }
+
+    private fun os3NeedsVerticalScrollReapply(host: ViewGroup, pager: View): Boolean {
+        val snap = sSnapshot ?: return false
+        if (snap.host !== host) {
+            return false
+        }
+        val contentSnap = snap.content ?: return false
+        val content = contentSnap.view as? ViewGroup ?: return false
+        if (!os3IsVisibleDescendantView(pager, content)) {
+            return false
+        }
+        if (!os3TrackedPagerAligned(pager)) {
+            return false
+        }
+        return os3ContentAboveRule(contentSnap) != 0
     }
 
     private fun os3ScheduleHorizontalReapply(host: ViewGroup) {
@@ -3329,7 +3377,7 @@ object LiquidGlassInstaller {
         return clp.getRules()[RelativeLayout.ABOVE]
     }
 
-    private fun os3IsVisibleDescendantView(view: View, ancestor: ViewGroup): Boolean {
+    private fun os3IsVisibleDescendantView(view: View, ancestor: View): Boolean {
         var current: View? = view
         while (current != null) {
             if (current.getVisibility() != View.VISIBLE || current.getAlpha() <= 0f) {
@@ -3366,13 +3414,17 @@ object LiquidGlassInstaller {
     }
 
     private fun os3ViewSubtreeHasUnmeasuredScroll(root: View): Boolean {
+        if (root.getVisibility() != View.VISIBLE) {
+            // GONE/INVISIBLE 子树（如数据页头部游戏卡内折叠的占位滚动容器）不是未就绪证据。
+            return false
+        }
         if (root.getWidth() <= 0 && root.getHeight() <= 0
             && os3IsPotentialVerticalScrollContainer(root)
         ) {
             return true
         }
-        // 遍历不因隐藏/alpha<=0 的加载容器剪枝，但只把自身仍为 0x0 的潜在纵向
-        // 滚动容器判为未就绪；已测量隐藏/离屏或横向容器不触发保持，静态页仍立即释放。
+        // 仅允许继续穿过 visibility=VISIBLE 的加载容器（可 alpha<=0），
+        // 只把自身仍为 0x0 的潜在纵向滚动容器判为未就绪；已测量/离屏/横向容器不触发。
         if (root is ViewGroup) {
             for (i in 0 until root.getChildCount()) {
                 val child = root.getChildAt(i) ?: continue
@@ -3442,6 +3494,7 @@ object LiquidGlassInstaller {
         }
         var hasVisiblePage = false
         var atPageOrigin = false
+        var alignedChild: View? = null
         for (i in 0 until pager.getChildCount()) {
             val child = pager.getChildAt(i) ?: continue
             if (child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0f) {
@@ -3451,6 +3504,7 @@ object LiquidGlassInstaller {
             val origin = child.getLeft().toFloat() + child.getTranslationX() - pager.getPaddingLeft()
             if (Math.abs(origin - scrollX) <= 1f) {
                 atPageOrigin = true
+                alignedChild = child
             }
             val localLeft = child.getLeft().toFloat() + child.getTranslationX() - scrollX
             val localRight = child.getRight().toFloat() + child.getTranslationX() - scrollX
@@ -3467,7 +3521,41 @@ object LiquidGlassInstaller {
         if (!hasVisiblePage) {
             return false
         }
-        return !atPageOrigin
+        if (!atPageOrigin) {
+            return true
+        }
+        val aligned = alignedChild ?: return false
+        return os3AlignedPageHasTransientClippedOldTarget(content, contentSnap, aligned)
+    }
+
+    private fun os3AlignedPageHasTransientClippedOldTarget(
+        content: ViewGroup,
+        contentSnap: ContentSnapshot,
+        alignedPage: View
+    ): Boolean {
+        for ((view, state) in contentSnap.insetStates) {
+            if (!state.ownsPadding && !state.clipApplied) {
+                continue
+            }
+            if (view === content) {
+                continue
+            }
+            if (!os3IsVisibleDescendantView(view, alignedPage)) {
+                continue
+            }
+            val viewHeight = view.getHeight()
+            if (viewHeight <= 0) {
+                continue
+            }
+            val rect = os3VisibleRectInContent(view, content) ?: continue
+            val visibleHeight = rect[3] - rect[1]
+            if (visibleHeight > 0f && visibleHeight + 1f < viewHeight) {
+                // 纵向滚到底/回弹期间旧主视口短暂被内容底边或容器高度变化裁剪，
+                // 但 pager 已对齐且旧目标仍可见；有限保持，待几何恢复后重判解锁。
+                return true
+            }
+        }
+        return false
     }
 
     private fun os3BeginStableHold(host: ViewGroup): Boolean {

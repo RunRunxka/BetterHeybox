@@ -3658,6 +3658,211 @@ public class Os3ContentLayoutTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3HorizontalPagerGoneZeroScrollHeaderDoesNotHold() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int width = root.getWidth();
+        int height = root.getHeight();
+        assertEquals(1080, width);
+        assertEquals(1920, height);
+
+        HorizontalPagerHost pager = new HorizontalPagerHost(activity);
+        FrameLayout dataPage = new FrameLayout(activity);
+        TrackingScrollView dataViewport = new TrackingScrollView(activity);
+        dataViewport.setClipToPadding(true);
+        dataViewport.setFillViewport(true);
+        addTallScrollContent(dataViewport, height * 3);
+        dataPage.addView(dataViewport, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout staticPage = new FrameLayout(activity);
+        FrameLayout gameCard = new FrameLayout(activity);
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 1088,
+                android.view.Gravity.TOP);
+        staticPage.addView(gameCard, cardLp);
+        FrameLayout goneWrap = new FrameLayout(activity);
+        goneWrap.setVisibility(View.GONE);
+        TrackingScrollView goneZeroScroll = new TrackingScrollView(activity);
+        goneWrap.addView(goneZeroScroll, new FrameLayout.LayoutParams(0, 0));
+        gameCard.addView(goneWrap, new FrameLayout.LayoutParams(0, 0));
+        FrameLayout invisibleWrap = new FrameLayout(activity);
+        invisibleWrap.setVisibility(View.INVISIBLE);
+        RefreshLikeWrapper hiddenNested = new RefreshLikeWrapper(activity);
+        invisibleWrap.addView(hiddenNested, new FrameLayout.LayoutParams(0, 0));
+        gameCard.addView(invisibleWrap, new FrameLayout.LayoutParams(0, 0));
+        pager.addView(dataPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        pager.addView(staticPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(pager, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertEquals(width, gameCard.getWidth());
+        assertEquals(1088, gameCard.getHeight());
+        assertEquals(View.VISIBLE, gameCard.getVisibility());
+        assertEquals(View.GONE, goneWrap.getVisibility());
+        assertEquals(0, goneZeroScroll.getWidth());
+        assertEquals(0, goneZeroScroll.getHeight());
+        assertEquals(View.INVISIBLE, invisibleWrap.getVisibility());
+        assertEquals(0, hiddenNested.getWidth());
+        assertEquals(0, hiddenNested.getHeight());
+
+        installAndLayout(fixture);
+        reflow(fixture);
+        ViewGroup host = fixture.host;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals(0, aboveRule(content));
+        assertEquals(inset, dataViewport.getPaddingBottom());
+
+        pager.scrollTo(width, 0);
+        layoutOnce(fixture);
+        assertEquals("GONE/INVISIBLE 头部空占位不得误触发保持，应立即回退",
+                host.getId(), aboveRule(content));
+        assertEquals(0, dataViewport.getPaddingBottom());
+        assertTrue(dataViewport.getClipToPadding());
+        assertNull("不应安排保持复核",
+                getInstallerField("sOs3HoldRecheck"));
+        int writes = content.layoutParamWrites;
+        for (int round = 0; round < 3; round++) {
+            layoutOnce(fixture);
+            assertEquals(host.getId(), aboveRule(content));
+            assertEquals(0, dataViewport.getPaddingBottom());
+            assertEquals(writes, content.layoutParamWrites);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    public void os3HorizontalPagerBottomTransientKeepsAndRecoversStableInset() {
+        Fixture fixture = createFixture(false);
+        Activity activity = fixture.activity;
+        ViewGroup root = fixture.root;
+        CountingContent content = (CountingContent) fixture.content;
+        content.removeView(fixture.scroll);
+        int width = root.getWidth();
+        int height = root.getHeight();
+        assertEquals(1080, width);
+        assertEquals(1920, height);
+
+        HorizontalPagerHost pager = new HorizontalPagerHost(activity);
+        FrameLayout dataPage = new FrameLayout(activity);
+        TrackingScrollView dataViewport = new TrackingScrollView(activity);
+        dataViewport.setClipToPadding(true);
+        dataViewport.setFillViewport(true);
+        addTallScrollContent(dataViewport, height * 3);
+        dataPage.addView(dataViewport, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout otherPage = new FrameLayout(activity);
+        pager.addView(dataPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        pager.addView(otherPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(pager, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        layoutRoot(root);
+        assertEquals(width, dataViewport.getWidth());
+        assertEquals(height, dataViewport.getHeight());
+
+        installAndLayout(fixture);
+        reflow(fixture);
+        ViewGroup host = fixture.host;
+        float density = root.getResources().getDisplayMetrics().density;
+        int capsule = Math.round(Os3FloatingMetrics.BAR_HEIGHT_DP * density);
+        int inset = capsule + host.getPaddingBottom() - content.getPaddingBottom();
+        assertEquals(0, aboveRule(content));
+        assertEquals(inset, dataViewport.getPaddingBottom());
+        assertFalse(dataViewport.getClipToPadding());
+
+        // 模拟底部滚动/回弹时旧主视口被裁剪：pager 已对齐、旧目标仍可见但 visibleH<viewH。
+        dataViewport.setTranslationY(200f);
+        layoutOnce(fixture);
+        int writes = content.layoutParamWrites;
+        assertEquals("底部 transient 应有限保持 ABOVE=0", 0, aboveRule(content));
+        assertEquals("底部 transient 不得撤销旧 inset",
+                inset, dataViewport.getPaddingBottom());
+        assertFalse(dataViewport.getClipToPadding());
+        assertNotNull("应安排一次性超时复核",
+                getInstallerField("sOs3HoldRecheck"));
+        assertTrue(((Long) getInstallerField("sOs3HoldStartedAt")).longValue() > 0L);
+        assertEquals(writes, content.layoutParamWrites);
+        layoutOnce(fixture);
+        assertEquals(0, aboveRule(content));
+        assertEquals(inset, dataViewport.getPaddingBottom());
+        assertEquals(writes, content.layoutParamWrites);
+
+        // 下一事件几何恢复：正常选中同一视口并取消保持，不进入 fallback。
+        dataViewport.setTranslationY(0f);
+        layoutOnce(fixture);
+        assertEquals(0, aboveRule(content));
+        assertEquals(inset, dataViewport.getPaddingBottom());
+        assertFalse(dataViewport.getClipToPadding());
+        assertNull("恢复后应取消保持复核",
+                getInstallerField("sOs3HoldRecheck"));
+        assertEquals(0L, ((Long) getInstallerField("sOs3HoldStartedAt")).longValue());
+        assertEquals(writes, content.layoutParamWrites);
+
+        // 若 transient 超过一次性500ms超时：回退后内容缩到1692；
+        // 下一事件几何恢复时必须重新选中并解锁 ABOVE=0/恢复旧 inset。
+        dataViewport.setTranslationY(200f);
+        layoutOnce(fixture);
+        assertEquals(0, aboveRule(content));
+        assertNotNull(getInstallerField("sOs3HoldRecheck"));
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(
+                600L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals("超时后应回退 ABOVE=host", host.getId(), aboveRule(content));
+        assertEquals(0, dataViewport.getPaddingBottom());
+        assertTrue(dataViewport.getClipToPadding());
+        assertNull(getInstallerField("sOs3HoldRecheck"));
+        assertEquals(0L, ((Long) getInstallerField("sOs3HoldStartedAt")).longValue());
+
+        // 模拟真实下一帧布局：ABOVE=host 使内容高度缩到1692；不派发全局布局回调。
+        dataViewport.setTranslationY(0f);
+        layoutRoot(fixture.root);
+        assertEquals(host.getId(), aboveRule(content));
+        assertEquals(0, dataViewport.getPaddingBottom());
+        assertEquals("回退后内容应缩到 host 上沿(1692)",
+                host.getTop(), content.getHeight());
+
+        // 仅纵向滚动事件（不调用 layoutOnce/reflow、不派发 globalLayout）：
+        // 现有 scrollChanged 合并重判应自动重新解锁 ABOVE=0/恢复旧 inset。
+        dispatchScrollChanged(fixture);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("内容缩小后仅纵向滚动事件应重新解锁 ABOVE=0",
+                0, aboveRule(content));
+        assertEquals("重新解锁后恢复 inset", inset, dataViewport.getPaddingBottom());
+        assertFalse(dataViewport.getClipToPadding());
+        assertNull(getInstallerField("sOs3HoldRecheck"));
+
+        // 下一次帧布局（仍不派发 globalLayout）应恢复内容高度1920。
+        layoutRoot(fixture.root);
+        assertEquals("重新解锁后布局应恢复1920", height, content.getHeight());
+        assertEquals(0, aboveRule(content));
+        assertEquals(inset, dataViewport.getPaddingBottom());
+        assertFalse(dataViewport.getClipToPadding());
+        int stableWrites = content.layoutParamWrites;
+        for (int round = 0; round < 3; round++) {
+            layoutOnce(fixture);
+            assertEquals(0, aboveRule(content));
+            assertEquals(inset, dataViewport.getPaddingBottom());
+            assertEquals(stableWrites, content.layoutParamWrites);
+        }
+    }
+
     // ==================== 夹具与工具 ====================
 
     private static final class Fixture {
